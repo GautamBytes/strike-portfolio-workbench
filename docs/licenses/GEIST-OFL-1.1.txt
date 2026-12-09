@@ -1,0 +1,5 @@
+Geist Sans & Geist Mono Font Software License
+Source packages: @fontsource/geist-sans, @fontsource/geist-mono
+(C) 2023-2024 Vercel / The Geist Project Authors (https://github.com/vercel/geist-font)
+Licensed under the SIL Open Font License, Version 1.1 (http://scripts.sil.org/OFL).
+Bundled locally via Vite with zero outbound font requests.

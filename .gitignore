@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+test-results/
+playwright-report/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
