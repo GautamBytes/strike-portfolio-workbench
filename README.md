@@ -43,6 +43,16 @@ npm test            # Vitest: double-entry invariants, 2-OS-process worker race,
 npm run test:e2e    # Playwright Chromium against built production server (1440/768/390px, keyboard nav, zero outbound requests, SQLite row assertions)
 ```
 
+**Playwright browser resolution & fresh checkout setup:** `playwright.config.ts` uses `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` when set, falls back to installed macOS Chrome (`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`) when available, and otherwise launches Playwright-managed Chromium. On a fresh checkout without macOS Chrome installed, install Playwright’s Chromium once or pass an explicit binary override:
+
+```bash
+# One-time Playwright-managed Chromium setup on a fresh checkout
+npx playwright install chromium
+
+# Or target a specific local Chrome/Chromium executable explicitly
+PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/path/to/chrome-or-chromium" npm run test:e2e
+```
+
 ---
 
 ## Policy Sources & Fixture Assumptions
