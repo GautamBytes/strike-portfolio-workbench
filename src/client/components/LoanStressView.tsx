@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
+import { simulateLoanStressReplay } from '../../shared/loanEngine.js';
+import './loan.css';
 import {
   formatBtcFromSats,
   formatLtvBps,
-  formatSats,
   formatUsdFromCents,
 } from '../../shared/format.js';
 import type { LoanStepOutcome, LoanWorkbenchState } from '../../shared/types.js';
@@ -44,392 +45,209 @@ function statusPillForLoan(status: LoanStepOutcome['status']): { cls: string; la
   }
 }
 
-const LoanScenarioCard: React.FC<{
-  title: string;
-  policyNote: string;
-  outcome: LoanStepOutcome;
-}> = ({ title, policyNote, outcome }) => {
-  const pill = statusPillForLoan(outcome.status);
-  const barPct = Math.min(100, Math.round(outcome.ltvBps / 100));
-  const barColor =
-    outcome.status === 'ACTIVE'
-      ? '#0A6842'
-      : outcome.status === 'WARNING_65' || outcome.status === 'PAYMENT_OVERDUE_GRACE'
-        ? '#B85E00'
-        : '#B42318';
+const dollars = (cents: number) => formatUsdFromCents(cents).replace(/\.00$/, '');
+const dayLabels = ['Start', 'Price drop', 'Repayment', 'Missed due date', '12:00 UTC', '12:01 UTC'];
+type Scenario = { kind: 'replay'; index: number } | { kind: 'equal'; price: number };
 
+function Contract({ result }: { result: LoanStepOutcome }) {
+  const badge = statusPillForLoan(result.status);
+  const standard = result.productType === 'STANDARD';
+  const sold = result.liquidatedSatsThisStep > 0;
   return (
-    <div className="panel">
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
-        <div>
-          <h3 className="panel-title">{title}</h3>
-          <div style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>{policyNote}</div>
-        </div>
-        <span className={`pill ${pill.cls}`}>{pill.label}</span>
+    <div className="ls-contract" data-testid={standard ? 'loan-standard' : 'loan-protected'}>
+      <div className="ls-between">
+        <h3>{standard ? 'Standard' : 'Volatility-proof'}</h3>
+        <span className={badge.cls}>{badge.label}</span>
       </div>
-
-      <div style={{ margin: '12px 0' }}>
-        <div className="row" style={{ justifyContent: 'space-between', fontSize: '12.5px', marginBottom: '5px' }}>
-          <span>Mark-to-Market LTV</span>
-          <strong className="mono">{formatLtvBps(outcome.ltvBps)}</strong>
-        </div>
-        <div className="ltv-track" aria-label={`LTV ${formatLtvBps(outcome.ltvBps)}`}>
-          <div className="ltv-fill" style={{ width: `${barPct}%`, background: barColor }} />
-        </div>
+      <div className="ls-value">
+        <strong key={result.ltvBps}>{formatLtvBps(result.ltvBps)}</strong>
+        <span>{sold ? 'LTV after sale' : 'Loan to value'}</span>
       </div>
-
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-          gap: '8px',
-          fontSize: '12.5px',
-          marginBottom: '10px',
-        }}
-      >
-        <div className="panel-muted" style={{ padding: '8px 10px' }}>
-          <div className="kpi-label">Principal / Overdue</div>
-          <div className="mono" style={{ fontWeight: 600 }}>
-            {formatUsdFromCents(outcome.principalUsdCents)}
-          </div>
-          <div className="mono" style={{ fontSize: '11.5px', color: outcome.overduePaymentUsdCents > 0 ? 'var(--err-ink)' : 'var(--ink-secondary)' }}>
-            Overdue: {formatUsdFromCents(outcome.overduePaymentUsdCents)}
-          </div>
-        </div>
-        <div className="panel-muted" style={{ padding: '8px 10px' }}>
-          <div className="kpi-label">Collateral Remaining</div>
-          <div className="mono" style={{ fontWeight: 600 }}>
-            {formatBtcFromSats(outcome.collateralSats)}
-          </div>
-          <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-            {formatUsdFromCents(outcome.collateralUsdCents)}
-          </div>
-        </div>
-      </div>
-
-      <div style={{ fontSize: '12.5px' }}>
-        <div>
-          <strong>Rule applied:</strong> {outcome.ruleApplied}
-        </div>
-        <div style={{ color: 'var(--ink-secondary)', marginTop: '4px' }}>
-          {outcome.explanation}
-        </div>
-        {outcome.liquidatedSatsThisStep > 0 && (
-          <div className="mono" style={{ color: 'var(--err-ink)', marginTop: '5px', fontWeight: 600 }}>
-            Collateral sold this step: {formatBtcFromSats(outcome.liquidatedSatsThisStep)}
-          </div>
-        )}
-      </div>
+      <p>{dollars(result.principalUsdCents)} principal · {dollars(result.collateralUsdCents)} collateral</p>
+      <p>{sold ? formatBtcFromSats(result.liquidatedSatsThisStep) + ' sold'
+        : result.overduePaymentUsdCents ? dollars(result.overduePaymentUsdCents) + ' overdue'
+        : result.marginCallDeadlineIso ? 'Reduce LTV to 65% within 72 hours'
+        : standard ? 'Margin call at 70% LTV' : 'No price-triggered margin call'}</p>
     </div>
   );
-};
+}
 
-export const LoanStressView: React.FC<Props> = ({
-  loans,
-  btcUsdCents,
-  availableSettledSats,
-  activeLoanHoldSats,
-  busy,
-  feedback,
-  onCreateQuote,
-  onReserveQuote,
-  onCompleteQuote,
-  onReleaseQuote,
-  onNavigateTab,
-}) => {
-  const [stepIndex, setStepIndex] = useState<number>(1); // Default to Day 5 -30% shock so divergence is immediately visible!
-  const [paymentUsdInput, setPaymentUsdInput] = useState<string>('1800');
+const lowPrice = 45_000;
+const highPrice = 100_000;
+const equalPrincipal = 8_000_000;
+const collateralBtc = 2;
+const thresholdY = (percent: number) => 170 - (percent - 40) * 3.2;
+const chartY = (price: number) => thresholdY(equalPrincipal / (price * collateralBtc));
+const thresholds = [[65, 'Warning'], [70, 'Call'], [85, 'Sale']] as const;
+const curve = Array.from({ length: 111 }, (_, i) => {
+  const price = lowPrice + 500 * i;
+  return (i === 0 ? 'M' : 'L') + i * 5 + ' ' + chartY(price);
+}).join(' ');
 
-  const steps = loans.replay.steps;
-  const currentStep = steps[Math.min(stepIndex, steps.length - 1)] ?? steps[0];
-  const quote = loans.activeQuote;
-
+function PriceChart({ price, change }: { price: number; change: (price: number) => void }) {
+  const x = (price - lowPrice) / 100;
+  const y = chartY(price);
   return (
-    <section aria-labelledby="loan-heading">
-      <div className="screen-header">
-        <div>
-          <p className="eyebrow">Screen 3 · Policy Replay Timeline + Live Ledger Cure</p>
-          <h1 id="loan-heading" className="screen-title">
-            Loan Stress Preview
-          </h1>
-          <p className="screen-sub">
-            Replays identical dated BTC price and payment events against Standard (50% max initial
-            LTV) and Volatility-Proof (40% max initial LTV) rules — kept strictly separate from the
-            executable BTC-funded payment flow below.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => onNavigateTab('autowithdraw')}
-        >
-          View Hold Impact on Screen 1
-        </button>
+    <div className="ls-chart">
+      <div className="ls-between">
+        <span>Bitcoin price</span>
+        <span>2 BTC per loan · $80,000 each</span>
       </div>
-
-      {feedback && (
-        <div className={`feedback ${feedback.tone}`} role="status" aria-live="polite">
-          {feedback.text}
-        </div>
-      )}
-
-      {/* PART A: REPLAYABLE DUAL-LOAN STRESS TIMELINE (SEPARATE FROM LIVE LEDGER) */}
-      <div className="panel-muted" style={{ marginBottom: '22px' }}>
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: '10px' }}>
-          <div>
-            <h2 className="panel-title">
-              A. Replayable Stress Timeline (Isolated Policy Sandbox — Does Not Touch Live Balances)
-            </h2>
-            <p className="panel-desc" style={{ marginBottom: 0 }}>
-              Both loans start with ₿2.00000000 collateral at $100,000/BTC ($200,000). Step through
-              each dated event to inspect why and when outcomes diverge.
-            </p>
-          </div>
-          <div className="row">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={stepIndex <= 0}
-              onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
-            >
-              Previous Event
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={stepIndex >= steps.length - 1}
-              onClick={() => setStepIndex((i) => Math.min(steps.length - 1, i + 1))}
-            >
-              Next Event
-            </button>
-          </div>
-        </div>
-
-        {/* Event Scrubber Pills */}
-        <div className="row" style={{ marginBottom: '14px' }} role="group" aria-label="Replay timeline events">
-          {steps.map((s, idx) => (
-            <button
-              key={s.event.id}
-              type="button"
-              className={`btn btn-sm ${idx === stepIndex ? 'btn-primary' : 'btn-secondary'}`}
-              aria-pressed={idx === stepIndex}
-              onClick={() => setStepIndex(idx)}
-            >
-              {idx + 1}. Day {s.event.day}
+      <div className="ls-between ls-price">
+        <strong>{dollars(price * 100)}</strong>
+        <div className="ls-actions">
+          {[100_000, 70_000, 55_000, 45_000].map(v => (
+            <button key={v} type="button" aria-pressed={v === price} onClick={() => change(v)}>
+              {v === highPrice ? 'Start' : '−' + (100 - v / 1000) + '%'}
             </button>
           ))}
         </div>
-
-        {currentStep && (
-          <>
-            <div
-              className="panel"
-              style={{
-                marginBottom: '14px',
-                padding: '12px 15px',
-                background: 'var(--bg-dark)',
-                color: '#FFFFFF',
-                borderColor: 'var(--border-dark)',
-              }}
-            >
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <strong>{currentStep.event.label}</strong>
-                <span className="mono" style={{ color: '#F7931A' }}>
-                  Replay BTC Spot: {formatUsdFromCents(currentStep.event.btcUsdCents)} ·{' '}
-                  {currentStep.event.timestampIso.slice(0, 16).replace('T', ' ')} UTC
-                </span>
-              </div>
-            </div>
-
-            <div className="grid-equal">
-              <LoanScenarioCard
-                title="Standard Term Loan (50% Initial LTV)"
-                policyNote="65% warning · 70% margin call (72h to ≤65%) · 85% immediate partial liquidation"
-                outcome={currentStep.standard}
-              />
-              <LoanScenarioCard
-                title="Volatility-Proof Loan (40% Initial LTV)"
-                policyNote="Zero price-triggered margin calls/liquidations · Strict 10-day missed-payment grace"
-                outcome={currentStep.volatilityProof}
-              />
-            </div>
-          </>
-        )}
       </div>
-
-      {/* PART B: EXECUTABLE BTC-FUNDED PAYMENT / MARGIN-CALL CURE (SHARED DOUBLE-ENTRY LEDGER) */}
-      <div className="panel">
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: '10px' }}>
-          <div>
-            <h2 className="panel-title">
-              B. Executable BTC-Funded Payment / Cure (Connected to Shared Double-Entry Ledger)
-            </h2>
-            <p className="panel-desc" style={{ marginBottom: 0 }}>
-              Reserving BTC here immediately creates a hold in{' '}
-              <span className="mono">member:btc:hold:loan_payment</span> and reduces sweepable BTC
-              on Screen 1. Quotes reject if BTC spot or available balance changes in a second tab.
-            </p>
-          </div>
-          <span className="pill pill-neutral mono">
-            Live Loan Balance: {formatUsdFromCents(loans.memberLiveLoanPrincipalUsdCents)} · Paid:{' '}
-            {formatUsdFromCents(loans.memberLiveLoanPaidUsdCents)}
+      <div className="ls-plot">
+        <svg viewBox="0 0 550 180" preserveAspectRatio="none" role="img"
+          aria-label="Loan to value before any sale, by Bitcoin price. Lower prices increase LTV.">
+          <defs>
+            <linearGradient id="ls-fill" x1="0" x2="0" y1="0" y2="1">
+              <stop stopColor="#f7931a" stopOpacity=".36" />
+              <stop offset="1" stopColor="#f7931a" stopOpacity=".02" />
+            </linearGradient>
+          </defs>
+          <path d={curve + ' L550 180 L0 180Z'} fill="url(#ls-fill)"/>
+          {thresholds.map(([mark]) => (
+            <path key={mark} d={'M0 ' + thresholdY(mark) + 'h550'}
+              stroke="#838383" strokeDasharray="4 5"/>
+          ))}
+          <path d={curve} fill="none" stroke="#f7931a" strokeWidth="3" vectorEffect="non-scaling-stroke"/>
+          <path d={'M' + x + ' 0V180'} stroke="#eee" strokeWidth="1.5" />
+        </svg>
+        <i style={{left: x / 5.5 + '%', top: y / 1.8 + '%'}} />
+        {thresholds.map(([level, name]) => (
+          <span key={level} className="ls-line" style={{top: thresholdY(level) / 1.8 + '%'}}>
+            {level}% · {name}
           </span>
-        </div>
-
-        <div className="kpi-strip-4">
-          <div className="kpi-cell">
-            <div className="kpi-label">Live Simulated BTC Spot</div>
-            <div className="kpi-val mono">{formatUsdFromCents(btcUsdCents)}</div>
-            <div className="kpi-sub">Pinned on quote preview</div>
-          </div>
-          <div className="kpi-cell">
-            <div className="kpi-label">Available Settled BTC</div>
-            <div className="kpi-val mono">{formatBtcFromSats(availableSettledSats)}</div>
-            <div className="kpi-sub mono">{formatSats(availableSettledSats)}</div>
-          </div>
-          <div className="kpi-cell">
-            <div className="kpi-label">Active Loan Payment Hold</div>
-            <div className="kpi-val mono">{formatBtcFromSats(activeLoanHoldSats)}</div>
-            <div className="kpi-sub">Mirrored live on Screen 1</div>
-          </div>
-          <div className="kpi-cell">
-            <div className="kpi-label">Payment Amount (USD)</div>
-            <div className="row" style={{ marginTop: '4px' }}>
-              <input
-                aria-label="Simulated BTC-funded payment USD amount"
-                className="input mono"
-                style={{ maxWidth: '110px', padding: '5px 8px' }}
-                type="number"
-                min={10}
-                step={50}
-                value={paymentUsdInput}
-                onChange={(e) => setPaymentUsdInput(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  const dollars = Number.parseFloat(paymentUsdInput);
-                  const cents = Number.isFinite(dollars) && dollars >= 1 ? Math.round(dollars * 100) : 180_000;
-                  void onCreateQuote(cents);
-                }}
-              >
-                Preview Quote
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {quote ? (
-          <div className="panel-muted">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
-              <div className="row">
-                <span
-                  className={`pill ${
-                    quote.status === 'COMPLETED'
-                      ? 'pill-ok'
-                      : quote.isStaleNow || quote.status === 'EXPIRED'
-                        ? 'pill-err'
-                        : quote.status === 'RESERVED'
-                          ? 'pill-warn'
-                          : 'pill-neutral'
-                  }`}
-                  data-testid="loan-quote-status"
-                >
-                  {quote.status === 'PREVIEW' && quote.isStaleNow
-                    ? 'STALE PREVIEW'
-                    : quote.status}
-                </span>
-                <strong className="mono">
-                  {formatUsdFromCents(quote.usdAmountCents)} = {formatBtcFromSats(quote.requiredSats)}
-                </strong>
-                <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                  @ {formatUsdFromCents(quote.btcSpotCentsSnapshot)}/BTC
-                </span>
-              </div>
-              <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-                hash:{quote.quoteHash} · expires {quote.expiresAtIso.slice(11, 16)} UTC
-              </span>
-            </div>
-
-            {quote.isStaleNow && quote.staleReason && (
-              <div className="feedback err" style={{ marginBottom: '10px' }}>
-                <strong>Quote stale:</strong> {quote.staleReason} Submitting this stale quote will
-                be rejected with zero ledger mutation. Refresh the quote first.
-              </div>
-            )}
-
-            <div className="row">
-              {quote.status === 'PREVIEW' && (
-                <>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${quote.isStaleNow ? 'btn-danger' : 'btn-primary'}`}
-                    disabled={busy}
-                    onClick={() =>
-                      onReserveQuote(quote.id, quote.quoteHash, `reserve:${quote.id}`)
-                    }
-                  >
-                    {quote.isStaleNow
-                      ? 'Submit Stale Quote (Rejects 409)'
-                      : 'Reserve BTC Hold'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={busy}
-                    onClick={() => onCreateQuote(quote.usdAmountCents)}
-                  >
-                    Refresh Quote
-                  </button>
-                </>
-              )}
-
-              {quote.status === 'RESERVED' && (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={busy}
-                    onClick={() => onCompleteQuote(quote.id, quote.idempotencyKey)}
-                  >
-                    Complete Payment (Idempotent)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    disabled={busy}
-                    onClick={() =>
-                      onReleaseQuote(quote.id, `cancel:${quote.id}`, 'CANCELED')
-                    }
-                  >
-                    Cancel &amp; Release Hold
-                  </button>
-                </>
-              )}
-
-              {quote.status === 'COMPLETED' && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={busy}
-                  onClick={() => onCompleteQuote(quote.id, quote.idempotencyKey)}
-                >
-                  Replay Complete Payment (Idempotent Check)
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="panel-muted" style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
-            Click <strong>Preview Quote</strong> to snapshot the live BTC spot price and available
-            balance, test stale-quote rejection in a second tab, or reserve a hold that reduces
-            sweepable BTC on Screen 1.
-          </div>
-        )}
+        ))}
       </div>
+      <input type="range" aria-label="Simulated Bitcoin price" min={lowPrice} max={highPrice}
+        aria-valuetext={dollars(price * 100)} step="500" value={price}
+        onChange={e => change(e.currentTarget.valueAsNumber)} />
+      <div className="ls-between ls-scale"><span>$45k</span><span>Pre-sale LTV · Standard thresholds</span><span>$100k</span></div>
+    </div>
+  );
+}
+
+export const LoanStressView: React.FC<Props> = ({
+  loans, btcUsdCents, availableSettledSats, activeLoanHoldSats, busy, feedback,
+  onCreateQuote, onReserveQuote, onCompleteQuote, onReleaseQuote, onNavigateTab,
+}) => {
+  const [scenario, setScenario] = useState<Scenario>({ kind: 'replay', index: 1 });
+  const [payment, setPayment] = useState('2700');
+  const steps = loans.replay.steps;
+  const choosePrice = (price: number) => setScenario({kind: 'equal', price});
+  const selectDay = (index: number) => setScenario({kind:'replay', index});
+  const current = scenario.kind === 'replay' ? steps[scenario.index] : simulateLoanStressReplay([
+    steps[0].event, {...steps[1].event, btcUsdCents: scenario.price * 100, label: 'Selected spot price'}
+  ], { standardPrincipalUsdCents: 8_000_000, volatilityProofPrincipalUsdCents: 8_000_000 }).steps[1];
+  const quote = loans.activeQuote;
+  const cents = Math.round(Number(payment) * 100);
+  const validPayment = Number.isSafeInteger(cents) && cents >= 100 &&
+    cents <= loans.memberLiveLoanPrincipalUsdCents && /^\d+(\.\d{1,2})?$/.test(payment);
+  const reserved = quote?.status === 'RESERVED';
+
+  return (
+    <section className="ls" aria-labelledby="loan-heading">
+      <div className="scene-head">
+        <div>
+          <h2 id="loan-heading">Loan stress preview</h2>
+          <p>Compare loan terms under the same price shock. The preview leaves your balance untouched.</p>
+        </div>
+        <div className="ls-mode">
+          <button aria-pressed={scenario.kind === 'replay'} onClick={() => selectDay(1)}>Event replay</button>
+          <button aria-pressed={scenario.kind === 'equal'} onClick={() => choosePrice(70_000)}>Equal loans</button>
+        </div>
+      </div>
+      <div className="ls-layout">
+        {scenario.kind === 'equal' ? <PriceChart price={scenario.price} change={choosePrice} /> :
+          <div className="ls-replay">
+            <div className="ls-between">
+              <span>Bitcoin price</span>
+              <span>{current.event.timestampIso.slice(0,16).replace('T',' ')} UTC</span>
+            </div>
+            <div className="ls-between ls-price">
+              <strong>{dollars(current.event.btcUsdCents)}</strong>
+              <span>{['Origination', '30% drop', '$10,000 repaid', '$950 overdue', 'Grace deadline', 'One minute later'][scenario.index]}</span>
+            </div>
+            <div className="ls-days" role="group" aria-label="Replay timeline events">
+              {steps.map(({event}, i) => <button type="button" key={event.id}
+                aria-pressed={scenario.index === i} onClick={() => selectDay(i)}>
+                  <b>{i+1}. Day {event.day}</b><small>{dayLabels[i]}</small>
+              </button>)}
+            </div>
+            <div className="ls-between ls-history">
+              <span>2 BTC each at origination</span>
+              <div className="ls-actions">
+                <button disabled={!scenario.index} onClick={() => selectDay(scenario.index-1)}>Previous Event</button>
+                <button disabled={scenario.index === steps.length-1} onClick={() => selectDay(scenario.index+1)}>Next Event</button>
+              </div>
+            </div>
+          </div>
+        }
+        <div className="ls-results" aria-live="polite">
+          <Contract result={current.standard}/>
+          <Contract result={current.volatilityProof}/>
+        </div>
+      </div>
+      <details className="ls-proof">
+        <summary>Loan rules and calculations</summary>
+        {[current.standard,current.volatilityProof].map(outcome=><div key={outcome.productType}>
+          <b>{outcome.productType === 'STANDARD' ? 'Standard' : 'Volatility-proof'} · {formatBtcFromSats(outcome.collateralSats)} remaining</b>
+          <p>{outcome.explanation}</p>
+        </div>)}
+        Both contracts can sell collateral if payments remain overdue past the 10-day grace period.
+      </details>
+      <section className="ls-payment" aria-label="BTC payment">
+        <div className="ls-between">
+          <h3>Pay with bitcoin</h3>
+          <span>Separate simulated loan · {dollars(loans.memberLiveLoanPrincipalUsdCents)} due · {dollars(loans.memberLiveLoanPaidUsdCents)} paid</span>
+        </div>
+        <div className="ls-summary">
+          <div>Payment rate<strong>{formatUsdFromCents(btcUsdCents)}</strong></div>
+          <div>Available<strong>{formatBtcFromSats(availableSettledSats)}</strong></div>
+          <div>Reserved<strong key={activeLoanHoldSats}>{formatBtcFromSats(activeLoanHoldSats)}</strong></div>
+          <div className="ls-actions">
+            <label>$ <input type="number" min="1" step="0.01" disabled={busy || reserved}
+              aria-label="Simulated BTC-funded payment USD amount" value={payment}
+              onChange={e => setPayment(e.currentTarget.value)}/></label>
+            <button className="btn btn-primary" disabled={busy || !validPayment || reserved}
+              onClick={() => void onCreateQuote(cents)}>Preview Quote</button>
+          </div>
+        </div>
+        {!validPayment && !reserved && <p>Enter an amount between $1 and your remaining principal, with up to two decimal places.</p>}
+        {quote && <div className="ls-between ls-quote">
+          <span>
+            <b data-testid="loan-quote-status">{quote.status === 'PREVIEW' && quote.isStaleNow ? 'STALE PREVIEW' : quote.status}</b>
+            {dollars(quote.usdAmountCents)} · {formatBtcFromSats(quote.requiredSats)} at {dollars(quote.btcSpotCentsSnapshot)}
+          </span>
+          <div className="ls-actions">
+            {quote.status === 'PREVIEW' && <>
+              <button className="btn btn-primary" disabled={busy || quote.isStaleNow}
+                onClick={() => onReserveQuote(quote.id, quote.quoteHash, 'reserve:'+quote.id)}>Reserve BTC Hold</button>
+              <button className="btn btn-secondary" disabled={busy} onClick={() => onCreateQuote(quote.usdAmountCents)}>Refresh Quote</button>
+            </>}
+            {reserved && <>
+              <button className="btn btn-primary" disabled={busy} onClick={() => onNavigateTab('autowithdraw')}>View withdrawal impact</button>
+              <button className="btn btn-secondary" disabled={busy} onClick={() => onCompleteQuote(quote.id, quote.idempotencyKey)}>Complete payment</button>
+              <button className="btn btn-secondary" disabled={busy} onClick={() => onReleaseQuote(quote.id, 'cancel:'+quote.id, 'CANCELED')}>Cancel &amp; Release Hold</button>
+            </>}
+            {quote.status === 'COMPLETED' && <button className="btn btn-secondary" disabled={busy}
+              onClick={() => onCompleteQuote(quote.id, quote.idempotencyKey)}>Replay payment</button>}
+          </div>
+        </div>}
+        {feedback && <p className={'ls-feedback '+feedback.tone} role="status">{feedback.text}</p>}
+        {quote && <details><summary>Quote details</summary>
+          <p>Quote {quote.quoteHash} · Expires {quote.expiresAtIso.slice(0,16).replace('T',' ')} UTC</p>
+          {quote.isStaleNow && <p>{quote.staleReason}</p>}
+        </details>}
+      </section>
     </section>
   );
 };

@@ -1,0 +1,79 @@
+.ls {font-variant-numeric:tabular-nums; color:var(--ink-primary)}
+.ls h3, .ls p {margin:0}
+.ls h3 {font-size:19px; letter-spacing:-.035em; font-weight:600}
+.ls-between,.ls-actions,.ls-mode,.ls-value {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.ls-between {justify-content:space-between}
+.ls-mode,.ls-layout,.ls-payment {background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:18px}
+.ls-mode {padding:4px;gap:0;border-radius:99px}
+.ls-mode button,.ls-price button,.ls-history button,.ls-days button {
+  background:transparent; border:0; color:var(--ink-secondary); padding:9px 15px;
+  font:inherit; font-size:14px; cursor:pointer; border-radius:99px
+}
+.ls button:hover:not(:disabled):not([aria-pressed=true]):not(.btn) {background:#313131;color:white}
+.ls button[aria-pressed=true] {background:white;color:black;font-weight:600}
+.ls-layout {display:grid;grid-template-columns:1.14fr 1fr}
+.ls-chart,.ls-replay,.ls-contract,.ls-payment {min-width:0;padding:18px 24px}
+.ls-chart,.ls-replay {display:flex;flex-direction:column;justify-content:space-between;gap:8px;font-size:14px;color:var(--ink-secondary)}
+.ls-price strong,.ls-value strong {font-size:clamp(32px,3.35vw,50px);font-weight:500;line-height:1.1;letter-spacing:-.06em;color:white}
+.ls-price span {color:var(--btc-accent);font-size:17px}
+.ls-price button,.ls-history button {border:1px solid #414141;font-size:13px;padding:6px 11px}
+.ls button:disabled {opacity:.48;cursor:not-allowed}
+.ls-days {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-block:5px}
+.ls-days button {padding:12px 13px;background:#222;border-radius:12px;text-align:left;color:#eee}
+.ls-days b,.ls-days small {display:block}
+.ls-days small {font-size:13px;opacity:.8}
+.ls-results {border-left:1px solid var(--border-subtle);display:grid;grid-template-rows:1fr 1fr}
+.ls-contract + .ls-contract {border-top:1px solid var(--border-subtle)}
+.ls-value {margin:6px 0;gap:12px;font-size:14px;color:var(--ink-secondary)}
+.ls-contract p {font-size:14px;color:var(--ink-secondary);line-height:1.4}
+.ls-contract .ls-between span {font-size:13px;font-weight:500;border-radius:6px;padding:3px 9px}
+.ls-contract .pill-ok {color:#7de3ac;background:#122b20}
+.ls-contract .pill-err,.ls-feedback.err {color:#ff938f;background:#321c1b}
+.ls-contract .pill-warn,.ls-feedback.warn {color:#ffb972;background:#332515}
+.ls-plot {height:178px;position:relative;margin:0 9px}
+.ls-plot svg {width:100%;height:100%}
+.ls-plot i {position:absolute;transform:translate(-50%,-50%);width:14px;height:14px;background:var(--btc-accent);border:2px solid white;border-radius:50%}
+.ls-line {position:absolute;right:0;font-size:12px;color:#ddd;line-height:1.1;background:var(--bg-surface);padding-left:7px}
+.ls-line {transform:translateY(-50%)}
+.ls-chart input {width:100%;margin:0;cursor:ew-resize;accent-color:var(--btc-accent);height:20px}
+.ls-scale {font-size:12px}
+.ls details {font-size:14px;color:var(--ink-secondary);overflow-wrap:anywhere}
+.ls details summary {padding:12px 0;cursor:pointer}
+.ls details[open] {padding-bottom:16px}
+.ls-proof div {margin-bottom:10px}
+.ls-proof b {color:white}
+.ls-payment {padding-block:16px;font-size:14px;color:var(--ink-secondary)}
+.ls-payment h3,.ls-payment strong,.ls-quote {color:white}
+.ls-summary {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto;gap:10px;align-items:center;margin-top:12px}
+.ls-summary strong {display:block;font-size:19px;letter-spacing:-.03em;font-weight:500}
+.ls-summary label {background:black;border:1px solid #444;border-radius:9px;padding:7px 12px;color:white}
+.ls-summary input {width:96px;border:0;background:black;color:white;font:inherit}
+.ls-quote {margin-top:14px;border-top:1px solid var(--border-subtle);padding-top:12px}
+.ls-quote b {font:500 13px var(--font-mono);color:var(--btc-accent);margin-right:12px}
+.ls .ls-feedback {font-size:14px;overflow-wrap:anywhere;padding:7px 10px;border-radius:8px;margin-top:10px}
+.ls-feedback.ok {background:#142b20;color:#90dfb3}
+.ls-payment details summary {padding-bottom:0}
+@media(prefers-reduced-motion:no-preference){
+  .ls-summary strong {animation:ls-enter .23s ease-out}
+  @keyframes ls-enter {from {opacity:.5;transform:translateY(4px)}}
+}
+@media(max-width:1050px){
+  .ls-chart,.ls-replay,.ls-contract,.ls-payment {padding:15px}
+  .ls-summary {grid-template-columns:repeat(3,1fr)}
+  .ls-summary .ls-actions {grid-column:1/-1}
+}
+@media(max-width:850px){
+  .ls-layout {grid-template-columns:minmax(0,1fr)}
+  .ls-results {border:0;border-top:1px solid var(--border-subtle)}
+}
+@media(max-width:580px){
+  .ls-summary {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ls-summary strong {font-size:16px}
+  .ls-days button {padding:9px;font-size:13px}
+  .ls-days small,.ls-scale {font-size:11px}
+  .ls-price button,.ls-history button {font-size:12px;padding:6px 9px}
+  .ls-chart>.ls-between:first-child,.ls-replay>.ls-between:first-child {font-size:12px}
+  .ls-results {grid-template-rows:auto}
+  .ls-chart .ls-scale {gap:3px}
+  .ls-quote span {overflow-wrap:anywhere}
+}

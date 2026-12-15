@@ -109,6 +109,8 @@ export interface AutoWithdrawalRecord {
   updatedAtIso: string;
   broadcastTxId: string | null;
   triggeredByWorker: string;
+  cancelUntilIso: string;
+  broadcastByIso: string;
 }
 
 export interface WorkerRaceOutcome {
@@ -143,6 +145,7 @@ export interface AutoWithdrawalPreview {
     | 'WAITING_FOR_SETTLEMENT'
     | 'WAITING_BELOW_THRESHOLD'
     | 'WAITING_DESTINATION_DELAY'
+    | 'ELIGIBLE'
     | 'QUEUED_READY'
     | 'PAUSED_DESTINATION_REVIEW'
     | 'HELD_BY_LOAN_RESERVATION';
@@ -158,6 +161,7 @@ export type SendGloballyStatus =
   | 'AWAITING_PAYOUT_CONFIRMATION'
   | 'ESCALATED_PARTNER_SILENT'
   | 'CONFIRMED_PAYOUT'
+  | 'PAYOUT_CONFLICT_REVIEW'
   | 'FAILED_REFUND_ELIGIBLE'
   | 'REFUNDED';
 

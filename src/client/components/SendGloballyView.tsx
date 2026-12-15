@@ -4,7 +4,19 @@ import {
   formatSats,
   formatUsdFromCents,
 } from '../../shared/format.js';
-import type { SendGloballyState } from '../../shared/types.js';
+import type { SendGloballyState, SendGloballyStatus } from '../../shared/types.js';
+import './transfer.css';
+
+const operationMessages = {
+  PARTNER_STILL_SILENT_OUTCOME_UNKNOWN: 'The partner hasn’t responded yet. No new payout or refund was issued.',
+  DUPLICATE_PAYOUT_BLOCKED: 'Second payout blocked. The recipient cannot be paid twice.',
+  TRANSFER_ALREADY_CONFIRMED: 'The recipient has already received the money. A refund is no longer available.',
+  REFUND_NOT_ELIGIBLE: 'Refund unavailable. We need confirmed non-delivery and funds from the partner.',
+  INVALID_WEBHOOK_SIGNATURE: 'We couldn’t verify this update. The transfer and balance are unchanged.',
+  DUPLICATE_EVENT_IGNORED: 'Repeated confirmation ignored. The recipient was paid only once.',
+  IGNORED_TERMINAL_STATE_IMMUTABLE: 'Outdated update ignored. The final result hasn’t changed.',
+  PAYOUT_CONFLICT_REVIEW: 'Conflicting reports require manual review before any further settlement.',
+};
 
 interface Props {
   sendGlobally: SendGloballyState;
@@ -40,394 +52,165 @@ export const SendGloballyView: React.FC<Props> = ({
   const [selectedId, setSelectedId] = useState<string>(
     sendGlobally.transfers[0]?.id ?? 'tx_sg_01'
   );
-  const [recoveryOpen, setRecoveryOpen] = useState<boolean>(true);
-  const [staleExpectedStatus, setStaleExpectedStatus] = useState<string>('ESCALATED_PARTNER_SILENT');
+  const [operations, setOperations] = useState(false);
+  const [actionFor, setActionFor] = useState<string | null>(null);
+  const tx = sendGlobally.transfers.find(t => t.id === selectedId) ?? sendGlobally.transfers[0];
+  if (!tx) return <p>No transfers available.</p>;
 
-  const tx =
-    sendGlobally.transfers.find((t) => t.id === selectedId) ?? sendGlobally.transfers[0];
-
-  if (!tx) {
-    return <div className="panel">No synthetic Send Globally transfers loaded.</div>;
-  }
-
-  const statusTone =
-    tx.effectiveStatus === 'CONFIRMED_PAYOUT' || tx.effectiveStatus === 'REFUNDED'
-      ? 'ok'
-      : tx.effectiveStatus === 'ESCALATED_PARTNER_SILENT' ||
-          tx.effectiveStatus === 'FAILED_REFUND_ELIGIBLE'
-        ? 'err'
-        : 'warn';
-
-  const statusLabelMap: Record<string, string> = {
-    LIGHTNING_SETTLED_DISPATCHED: 'Lightning Settled · Dispatched to Partner',
-    AWAITING_PAYOUT_CONFIRMATION: 'Awaiting payout confirmation (past estimate)',
-    ESCALATED_PARTNER_SILENT: 'Escalated — Partner silent > 1h past estimate',
-    CONFIRMED_PAYOUT: 'Confirmed Payout (Terminal)',
-    FAILED_REFUND_ELIGIBLE: 'Non-Delivery Confirmed · Refund Eligible',
-    REFUNDED: 'Verified Refund Issued (Terminal)',
+  const { effectiveStatus: status, id } = tx;
+  const usd = formatUsdFromCents(tx.senderDebitUsdCents).replace(/\.00$/, '');
+  const php = formatPhpFromCentavos(tx.payoutPhpCentavos).replace(/\.00$/, '');
+  const recipient = tx.recipientName.replace(' (Synthetic)', '');
+  const eta = tx.deliveryEstimateIso.slice(11, 16) + ' UTC';
+  const receipt = {
+    LIGHTNING_SETTLED_DISPATCHED: ['On the way', 'The local partner accepted the transfer. We’re waiting for confirmation that the money arrived.', 'Lightning Settled · Dispatched to Partner'],
+    AWAITING_PAYOUT_CONFIRMATION: ['Taking longer than expected', 'The delivery estimate has passed. Please don’t send the money again.', 'Awaiting payout confirmation (past estimate)'],
+    ESCALATED_PARTNER_SILENT: ['Checking with the partner', 'It’s been over an hour since the estimate. Use the transfer reference to follow up with support.', 'Escalated — Partner silent > 1h past estimate'],
+    CONFIRMED_PAYOUT: ['Delivered', `${recipient} received ${php}. The payout partner confirmed delivery. No further action is needed.`, 'Confirmed Payout (Terminal)'],
+    FAILED_REFUND_ELIGIBLE: ['Refund ready', `The partner confirmed that ${recipient} didn’t receive the money. ${usd} is available for a refund.`, 'Non-Delivery Confirmed · Refund Eligible'],
+    REFUNDED: ['Money returned', `${usd} is back in your cash balance. The recipient was not paid.`, 'Verified Refund Issued (Terminal)'],
+    PAYOUT_CONFLICT_REVIEW: ['Under review', 'The partner sent conflicting updates. Both payout and refund are on hold while the transfer is reviewed.', 'Conflicting partner reports · Review required'],
+  } satisfies Record<SendGloballyStatus, [string, string, string]>;
+  const [title, description, detail] = receipt[status];
+  const delivered = status === 'CONFIRMED_PAYOUT';
+  const refunded = status === 'REFUNDED';
+  const review = status === 'PAYOUT_CONFLICT_REVIEW';
+  const settled = delivered || refunded;
+  const latest = tx.partnerEvents[0];
+  const result = actionFor === id ? feedback : null;
+  const operationMessage = result && Object.entries(operationMessages)
+    .find(([code]) => result.text.includes(code))?.[1];
+  const time = (value: string) => value.slice(11, 16) + ' UTC';
+  const act = (fn: () => Promise<void>) => {
+    setActionFor(id);
+    void fn();
   };
+  const steps = [
+    refunded ? 'Cash returned' : 'Cash sent',
+    'Lightning settled',
+    tx.stagePartnerDispatch === 'ACCEPTED' ? 'Partner accepted' : 'Partner canceled',
+    review ? 'Under review' : delivered ? 'Delivered' : tx.nonDeliveryConfirmed ? 'Not delivered' : 'Payout pending',
+  ];
 
   return (
-    <section aria-labelledby="sg-heading">
-      <div className="screen-header">
+    <section className="sg" aria-labelledby="sg-heading" data-finished={settled}>
+      <div className="scene-head">
         <div>
-          <p className="eyebrow">Screen 2 · USD → PHP Corridor · Local Partner Simulator</p>
-          <h1 id="sg-heading" className="screen-title">
-            Send Globally Transfer Recovery
-          </h1>
-          <p className="screen-sub">
-            Separates sender debit, Lightning settlement, partner dispatch, and recipient payout
-            confirmation. Reconciles silent partners via HMAC-SHA256 webhooks and status API without
-            double-paying or premature refunds.
-          </p>
+          <h2 id="sg-heading">Send Globally</h2>
+          <p>United States to the Philippines · {tx.supportRef}</p>
         </div>
-
-        <div className="row" role="group" aria-label="Select synthetic Send Globally transfer">
-          {sendGlobally.transfers.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`btn btn-sm ${item.id === tx.id ? 'btn-primary' : 'btn-secondary'}`}
-              aria-pressed={item.id === tx.id}
-              onClick={() => {
-                setSelectedId(item.id);
-                setStaleExpectedStatus(item.effectiveStatus);
-              }}
-            >
-              {item.supportRef} ({formatUsdFromCents(item.senderDebitUsdCents)})
+        <div className="sg-toggle" role="group" aria-label="Transfer view">
+          <button aria-pressed={!operations} onClick={() => setOperations(false)}>Customer</button>
+          <button aria-pressed={operations} onClick={() => setOperations(true)}>Operations</button>
+        </div>
+      </div>
+      <div className="sg-board">
+        <div className="sg-visual">
+          <div className="sg-amounts">
+            <div><span>{refunded ? 'Refunded' : 'You sent'}</span><strong>{usd}<small>USD</small></strong></div>
+            <div><span>{delivered ? 'Received' : refunded || tx.refundEligible ? 'Not paid' : 'Payout amount'}</span><strong>{php}<small>PHP</small></strong></div>
+          </div>
+          <svg className="sg-map" viewBox="0 0 640 220" role="img" aria-label={`United States to Philippines. ${title}`}>
+            <defs>
+              <pattern id="sg-land" width="6" height="6" patternUnits="userSpaceOnUse">
+                <rect width="3.6" height="3.6" rx=".7" fill="#57585b"/>
+              </pattern>
+              <path id="sg-route" pathLength="100" d={refunded || tx.refundEligible ? "M123 143 Q321 -46 505 105" : "M505 105 Q321 -46 123 143"}/>
+            </defs>
+            <g fill="url(#sg-land)">
+              <path d="M0 0H249L232 19L203 15L186 25L160 22L136 47L162 43L187 37L176 60L148 83L134 74L127 60L106 71L116 98L101 94L94 79L86 86L91 98L77 103L86 110L78 122L55 130L45 124L60 152L48 165L35 149L23 134L20 151L8 147L0 134Z M151 69L162 84L145 108L119 117L127 104L146 96Z M98 117L104 128L96 137L91 126Z M115 133L128 134L130 149L122 146L130 162L116 150Z M133 154L145 161L139 168L131 162Z M132 172L145 170L151 184L139 187L125 181Z M67 176L92 158L115 191L106 200L76 198Z M0 165L14 169L58 219L41 219L4 188Z M37 173L44 177L61 215L47 200Z M132 194L153 184L188 195L201 211L163 200L165 216L140 214Z M199 186L248 199L260 217L244 209L215 211Z"/>
+              <path d="M640 0H563L528 30L537 11L519 19L492 7L466 16L444 0L390 2L346 24L359 34L327 39L354 57L381 46L401 32L429 54L454 74L462 95L454 109L468 127L471 142L494 157L485 134L501 156L538 168L547 179L559 180L556 158L548 169L530 166L521 138L535 130L553 128L565 145L561 126L576 112L577 99L609 81L591 76L614 62L632 71L627 46L607 50L582 43L599 32L620 40L640 29Z M580 0L590 15L608 18L617 2Z M571 189L597 202L612 220H585Z M574 147L599 152L617 160L585 158Z M285 120L298 127L292 131Z"/>
+            </g>
+            <use href="#sg-route" fill="none" stroke="#909096" strokeWidth="1.6" strokeDasharray="1 1.5" />
+            <use key={id + status} className="sg-path" href="#sg-route" strokeWidth="2.4" fill="none" />
+            <g transform="translate(505 105)"><circle r="13" fill="black"/><circle r="6" fill="white"/>{tx.refundEligible && <circle className="sg-signal" r="12" fill="none" stroke="currentColor"/>}</g>
+            <g transform="translate(123 143)">
+              <circle r="13" fill="black"/><circle r="7" fill="currentColor"/>
+              {!settled && !tx.refundEligible && <circle className="sg-signal" r="12" fill="none" stroke="currentColor"/>}
+            </g>
+            <rect x="75" y="163" width="96" height="27" rx="13" fill="#050505"/>
+            <rect x="476" y="62" width="58" height="27" rx="13" fill="#050505"/>
+            <text x="123" y="182">Manila</text><text x="505" y="81">US</text>
+          </svg>
+          <ol className="sg-steps" aria-label="Transfer progress">
+            {steps.map((label, i) => <li key={label} aria-current={i === 3 ? 'step' : undefined}>{label}</li>)}
+          </ol>
+        </div>
+        <div className="sg-side">
+          <div className="sg-summary" role="status" key={id + status}>
+            <span>{operations ? 'Transfer status' : `To ${recipient}`}</span>
+            <h3 data-testid="sg-title">{title}</h3>
+            <p>{operations && operationMessage && !review ? operationMessage : description}</p>
+          </div>
+          {operations ? <>
+            <div className="sg-line"><span>Delivery estimate</span><b>{eta}</b></div>
+            <div className="sg-line"><span>Refund available</span><b>{tx.refundEligible ? formatUsdFromCents(tx.recoverableFundedUsdCents) : 'No'}</b></div>
+            <div className="sg-group">
+              <button className="btn btn-secondary" disabled={busy} aria-label="Reconcile via Partner Status API" onClick={() => act(() => onReconcile(id))}>Check partner</button>
+              <button className="btn btn-secondary" disabled={busy} aria-label="Attempt Second Payout (Blocked)" onClick={() => act(() => onAttemptSecondPayout(id))}>Test second payout</button>
+              <button className={tx.refundEligible ? 'btn btn-primary' : 'btn btn-secondary'} disabled={busy}
+                aria-label={tx.refundEligible ? 'Issue Verified Refund' : 'Attempt Refund (Blocked Until Eligible)'}
+                onClick={() => act(() => onIssueRefund(id, tx.effectiveStatus))}>
+                {tx.refundEligible ? 'Issue verified refund' : 'Test refund'}
+              </button>
+            </div>
+          </> : <>
+            <div className="sg-line"><span>Destination</span><b>{tx.recipientBank}</b></div>
+            <div className="sg-line"><span>Original estimate</span><b>{eta}</b></div>
+            <div className="sg-line"><span>Transfer reference</span><b>{tx.supportRef}</b></div>
+            <div className="sg-line"><span>Available cash</span><b>{formatUsdFromCents(usdAvailableCents)}</b></div>
+          </>}
+        </div>
+      </div>
+      <div className="sg-controls">
+        <div role="group" className="sg-toggle" aria-label="Select transfer">
+          {sendGlobally.transfers.map(item => (
+            <button key={item.id} aria-pressed={item.id === tx.id} disabled={busy}
+              aria-label={item.supportRef + ' (' + formatUsdFromCents(item.senderDebitUsdCents) + ')'}
+              onClick={() => {setSelectedId(item.id);setActionFor(null);}}>
+              {formatUsdFromCents(item.senderDebitUsdCents).replace(/\.00$/, '')} · {item.recipientName.split(' ')[0]}
             </button>
           ))}
         </div>
-      </div>
-
-      {feedback && (
-        <div className={`feedback ${feedback.tone}`} role="status" aria-live="polite">
-          {feedback.text}
-        </div>
-      )}
-
-      {/* Transfer Receipt Header Banner */}
-      <div className={`banner ${statusTone}`} role="status" aria-live="polite">
-        <div style={{ flex: 1, minWidth: '250px' }}>
-          <div className="row">
-            <span
-              className={`pill ${
-                statusTone === 'ok'
-                  ? 'pill-ok'
-                  : statusTone === 'err'
-                    ? 'pill-err'
-                    : 'pill-warn'
-              }`}
-              data-testid="sg-effective-status"
-            >
-              {statusLabelMap[tx.effectiveStatus] ?? tx.effectiveStatus}
-            </span>
-            <span className="mono" style={{ fontSize: '12px' }}>
-              Support Ref: <strong>{tx.supportRef}</strong> · Partner Ref:{' '}
-              <strong>{tx.partnerRef}</strong>
-            </span>
-          </div>
-          <h2 className="banner-title tabular">
-            {formatUsdFromCents(tx.senderDebitUsdCents)} USD →{' '}
-            {formatPhpFromCentavos(tx.payoutPhpCentavos)} PHP · {tx.recipientName} (
-            {tx.recipientBank})
-          </h2>
-          <p className="banner-copy mono" style={{ fontSize: '12px' }}>
-            Estimate: {tx.deliveryEstimateIso.slice(11, 16)} UTC · Escalation (+1h):{' '}
-            {tx.escalationThresholdIso.slice(11, 16)} UTC · Last verified:{' '}
-            {tx.lastVerifiedAtIso.slice(11, 16)} UTC · Sender USD available:{' '}
-            {formatUsdFromCents(usdAvailableCents)}
-          </p>
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={busy}
-          onClick={() => onReconcile(tx.id)}
-        >
-          Reconcile via Partner Status API
-        </button>
-      </div>
-
-      {/* 4-Stage Receipt Breakdown */}
-      <div className="stage-grid" aria-label="Four-stage transfer receipt">
-        <div className={`stage-card ${tx.stageSenderDebit === 'REFUNDED' ? 'warn' : 'done'}`}>
-          <div className="kpi-label">1. Sender Debit</div>
-          <div className="kpi-val mono">{formatUsdFromCents(tx.senderDebitUsdCents)}</div>
-          <div className="kpi-sub">
-            Status: <strong>{tx.stageSenderDebit}</strong>
-          </div>
-        </div>
-
-        <div className="stage-card done">
-          <div className="kpi-label">2. Lightning Settlement</div>
-          <div className="kpi-val mono">{formatSats(tx.lightningSats)}</div>
-          <div className="kpi-sub mono">SETTLED · preimage {tx.lightningPreimage.slice(0, 10)}…</div>
-        </div>
-
-        <div
-          className={`stage-card ${
-            tx.stagePartnerDispatch === 'CANCELLED_NON_DELIVERY' ? 'err' : 'done'
-          }`}
-        >
-          <div className="kpi-label">3. Partner Dispatch</div>
-          <div className="kpi-val mono">{tx.partnerRef}</div>
-          <div className="kpi-sub">
-            Status: <strong>{tx.stagePartnerDispatch}</strong>
-          </div>
-        </div>
-
-        <div
-          className={`stage-card ${
-            tx.stageRecipientPayout === 'CONFIRMED'
-              ? 'done'
-              : tx.stageRecipientPayout === 'ESCALATED' ||
-                  tx.stageRecipientPayout === 'NON_DELIVERY_CONFIRMED'
-                ? 'err'
-                : 'warn'
-          }`}
-        >
-          <div className="kpi-label">4. Recipient Payout</div>
-          <div className="kpi-val mono">{formatPhpFromCentavos(tx.payoutPhpCentavos)}</div>
-          <div className="kpi-sub">
-            Status: <strong>{tx.stageRecipientPayout}</strong>
-          </div>
+        <div className="sg-group" role="group" aria-label="Simulation controls">
+          <span>Simulate</span>
+          <button className="btn btn-secondary" disabled={busy} aria-label="Clock +20m (Past Estimate)" onClick={() => {setActionFor(null);void onAdvanceMinutes(20);}}>+20 min</button>
+          <button className="btn btn-secondary" disabled={busy} aria-label="Clock +60m (Escalate >1h)" onClick={() => {setActionFor(null);void onAdvanceMinutes(60);}}>+1 hour</button>
+          {operations && <>
+            <button className="btn btn-primary" disabled={busy} aria-label="Partner: Emit Late PAYOUT_CONFIRMED" onClick={() => act(() => onPartnerSim(id, 'late-confirm'))}>Confirm payout</button>
+            <button className="btn btn-secondary" disabled={busy} aria-label="Partner: Confirm Non-Delivery & Fund Refund" onClick={() => act(() => onPartnerSim(id, 'failed-non-delivery'))}>Confirm non-delivery</button>
+          </>}
         </div>
       </div>
-
-      <div className="grid-2">
-        {/* Left: Recovery Action Guard & Refund Eligibility */}
-        <div className="stack-md">
-          <div className="panel">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
-              <h2 className="panel-title">Transfer Recovery &amp; Refund Guard</h2>
-              <span className="pill pill-neutral mono">Terminal: {tx.terminalOutcome}</span>
-            </div>
-            <p className="panel-desc">
-              While partner outcome is unknown, both a second payout and a premature refund are
-              blocked. Refunds require authoritative non-delivery confirmation AND a funded
-              recoverable balance.
-            </p>
-
-            <div className="panel-muted" style={{ marginBottom: '12px', fontSize: '13px' }}>
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span>Authoritative non-delivery confirmed:</span>
-                <strong className="mono">{tx.nonDeliveryConfirmed ? 'YES' : 'NO'}</strong>
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: '4px' }}>
-                <span>Funded recoverable USD balance:</span>
-                <strong className="mono">{formatUsdFromCents(tx.recoverableFundedUsdCents)}</strong>
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: '4px' }}>
-                <span>Refund eligible now:</span>
-                <strong className="mono">{tx.refundEligible ? 'YES' : 'NO (BLOCKED)'}</strong>
-              </div>
-            </div>
-
-            {recoveryOpen && (
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={busy}
-                  onClick={() => onAttemptSecondPayout(tx.id)}
-                >
-                  Attempt Second Payout (Blocked)
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${tx.refundEligible ? 'btn-primary' : 'btn-danger'}`}
-                  disabled={busy}
-                  onClick={() => onIssueRefund(tx.id, staleExpectedStatus)}
-                >
-                  {tx.refundEligible
-                    ? 'Issue Verified Refund'
-                    : 'Attempt Refund (Blocked Until Eligible)'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setRecoveryOpen(true)}
-                >
-                  Recovery Open
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* State Transition History */}
-          <div className="panel">
-            <h2 className="panel-title">State Transition History</h2>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Transition</th>
-                    <th>Note</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tx.stateHistory.map((h, i) => (
-                    <tr key={`${h.timestampIso}-${i}`}>
-                      <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                        {h.timestampIso.slice(11, 16)} UTC
-                      </td>
-                      <td className="mono">
-                        {h.fromStatus} → <strong>{h.toStatus}</strong>
-                      </td>
-                      <td>{h.note}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+      {operations && <>
+        <div className="sg-group sg-tests" role="group" aria-label="Partner simulator tests">
+          <span>Partner events</span>
+          <button className="btn btn-secondary" disabled={busy} aria-label="Partner: Replay Identical Event Twice" onClick={() => act(() => onPartnerSim(id, 'duplicate-confirm'))}>Replay confirmation</button>
+          <button className="btn btn-secondary" disabled={busy} aria-label="Partner: Emit Stale PENDING" onClick={() => act(() => onPartnerSim(id, 'stale-pending'))}>Send stale update</button>
+          <button className="btn btn-secondary" disabled={busy} aria-label="Partner: Emit Invalid HMAC Signature" onClick={() => act(() => onPartnerSim(id, 'invalid-signature'))}>Test invalid signature</button>
         </div>
-
-        {/* Right: Inspectable Partner Webhook Event Ledger */}
-        <div className="panel">
-          <h2 className="panel-title">
-            Signed Partner Webhook Events ({tx.partnerEvents.length})
-          </h2>
-          <p className="panel-desc">
-            Delivered over loopback from <span className="mono">{sendGlobally.partnerBaseUrl}</span>{' '}
-            with <span className="mono">HMAC-SHA256</span> verification. Duplicate IDs, invalid
-            signatures, and post-terminal events never mutate the ledger.
-          </p>
-
-          {tx.partnerEvents.length === 0 ? (
-            <div className="panel-muted" style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
-              No partner webhook received yet (partner silent since dispatch).
-            </div>
-          ) : (
-            <div className="stack-sm">
-              {tx.partnerEvents.map((e) => (
-                <div
-                  key={e.id}
-                  style={{
-                    border: '1px solid var(--border-subtle)',
-                    borderRadius: 'var(--radius-sm)',
-                    padding: '10px 12px',
-                    background: 'var(--bg-surface)',
-                  }}
-                >
-                  <div
-                    className="row"
-                    style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}
-                  >
-                    <div
-                      className="mono"
-                      style={{ fontWeight: 600, fontSize: '12px', wordBreak: 'break-all' }}
-                    >
-                      {e.partnerEventId}
-                    </div>
-                    <span
-                      className={`pill ${e.signatureValid ? 'pill-ok' : 'pill-err'}`}
-                      style={{ flexShrink: 0 }}
-                    >
-                      {e.signatureValid ? 'Valid' : 'Invalid (401)'}
-                    </span>
-                  </div>
-                  <div
-                    className="row"
-                    style={{ justifyContent: 'space-between', marginTop: '6px', gap: '8px' }}
-                  >
-                    <span
-                      className="mono"
-                      style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}
-                    >
-                      {e.eventType}
-                    </span>
-                    <span
-                      className={`pill ${
-                        e.accepted
-                          ? 'pill-ok'
-                          : e.disposition === 'DUPLICATE_EVENT_IGNORED'
-                            ? 'pill-neutral'
-                            : 'pill-err'
-                      }`}
-                    >
-                      {e.disposition}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Separated Local Partner Simulator Controls */}
-      <div className="demo-box" aria-label="Local Partner Simulator controls">
-        <div className="demo-box-header">
-          <span className="eyebrow" style={{ margin: 0 }}>
-            Local Partner Simulator Controls (Loopback HTTP + HMAC-SHA256)
-          </span>
-          <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-            Target: {tx.partnerRef} ({tx.supportRef})
-          </span>
-        </div>
-        <div className="row">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onAdvanceMinutes(20)}
-          >
-            Clock +20m (Past Estimate)
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onAdvanceMinutes(60)}
-          >
-            Clock +60m (Escalate &gt;1h)
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={busy}
-            onClick={() => onPartnerSim(tx.id, 'late-confirm')}
-          >
-            Partner: Emit Late PAYOUT_CONFIRMED
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onPartnerSim(tx.id, 'duplicate-confirm')}
-          >
-            Partner: Replay Identical Event Twice
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onPartnerSim(tx.id, 'stale-pending')}
-          >
-            Partner: Emit Stale PENDING
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={busy}
-            onClick={() => onPartnerSim(tx.id, 'invalid-signature')}
-          >
-            Partner: Emit Invalid HMAC Signature
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onPartnerSim(tx.id, 'failed-non-delivery')}
-          >
-            Partner: Confirm Non-Delivery &amp; Fund Refund
-          </button>
-        </div>
-      </div>
+        {result && <div role="status" className="sg-log" data-tone={result.tone}>{result.text}</div>}
+        {latest && <div className="sg-last">
+          <span>{latest.signatureValid ? 'Valid signature' : 'Invalid (401)'}</span>
+          <code>{latest.disposition}</code>
+        </div>}
+      </>}
+      <details className="sg-details">
+        <summary>Transfer history and evidence</summary>
+        <div data-testid="sg-effective-status">{detail}</div>
+        <p>Partner {tx.partnerRef} · Estimated {eta} · Escalation after {time(tx.escalationThresholdIso)} · Last verified {time(tx.lastVerifiedAtIso)}</p>
+        <p>Lightning · {formatSats(tx.lightningSats)} sats · {tx.stageLightning} · {tx.lightningPreimage}</p>
+        <p>Sender {tx.stageSenderDebit} · Partner {tx.stagePartnerDispatch} · Payout {tx.stageRecipientPayout}</p>
+        <p>Non-delivery confirmed · {tx.nonDeliveryConfirmed ? 'Yes' : 'No'} · Refund funding recorded · {formatUsdFromCents(tx.recoverableFundedUsdCents)}</p>
+        {tx.stateHistory.map((item, i) => <p key={i}><b>{time(item.timestampIso)} · {item.actor}</b><br />{item.fromStatus} → {item.toStatus} · {item.note}</p>)}
+        {operations && <>
+          <h4>Signed partner events · {sendGlobally.partnerBaseUrl}</h4>
+          {tx.partnerEvents.map(event => <p key={event.id}>
+            <b>{event.partnerEventId} · {time(event.receivedAtIso)}</b><br/>
+            {event.payloadSummary} · {event.signatureValid ? 'Verified' : 'Invalid signature'} · {event.disposition}
+          </p>)}
+        </>}
+      </details>
     </section>
   );
 };

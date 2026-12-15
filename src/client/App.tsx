@@ -7,17 +7,19 @@ import { LoanStressView } from './components/LoanStressView';
 import { SendGloballyView } from './components/SendGloballyView';
 
 type TabId = 'autowithdraw' | 'sendglobally' | 'loans';
-const TABS: TabId[] = ['autowithdraw', 'sendglobally', 'loans'];
+const TABS: TabId[] = ['sendglobally', 'autowithdraw', 'loans'];
+const titles = { sendglobally: 'Send Globally', autowithdraw: 'Withdrawals', loans: 'Loans' };
 
 function readInitialTab(): TabId {
   const raw = new URLSearchParams(window.location.search).get('tab');
   if (raw === 'sendglobally' || raw === 'loans' || raw === 'autowithdraw') return raw;
-  return 'autowithdraw';
+  return 'sendglobally';
 }
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>(readInitialTab);
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
+  const [epoch, setEpoch] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [showLedger, setShowLedger] = useState(false);
@@ -43,7 +45,13 @@ export const App: React.FC = () => {
   }, [loadSnapshot]);
 
   const selectTab = (tab: TabId) => {
+    if (tab === activeTab) return;
     setActiveTab(tab);
+    setAwFeedback(null);
+    setSgFeedback(null);
+    setLoanFeedback(null);
+    setShowLedger(false);
+    window.scrollTo(0, 0);
     const url = new URL(window.location.href);
     url.searchParams.set('tab', tab);
     window.history.replaceState({}, '', url.toString());
@@ -71,6 +79,9 @@ export const App: React.FC = () => {
     setLoanFeedback(null);
     try {
       const snap = await api.resetDemo();
+      setEpoch(n => n + 1);
+      setShowLedger(false);
+      window.scrollTo(0, 0);
       setSnapshot(snap);
       setGlobalError(null);
     } catch (err) {
@@ -83,6 +94,9 @@ export const App: React.FC = () => {
   const handleAdvanceClock = async (minutes: number) => {
     setBusy(true);
     try {
+      setAwFeedback(null);
+      setSgFeedback(null);
+      setLoanFeedback(null);
       const snap = await api.advanceClock(minutes);
       setSnapshot(snap);
     } catch (err) {
@@ -285,7 +299,7 @@ export const App: React.FC = () => {
       };
       const isErr = (delivery.httpStatus ?? 200) >= 400;
       setSgFeedback({
-        tone: isErr ? 'err' : 'ok',
+        tone: isErr || delivery.body?.disposition === 'PAYOUT_CONFLICT_REVIEW' ? 'err' : 'ok',
         text: isErr
           ? `Partner webhook returned HTTP ${delivery.httpStatus} (${delivery.body?.error ?? 'REJECTED'}): ${delivery.body?.message ?? 'Rejected safely with zero ledger changes.'}`
           : `Partner simulator delivered "${action}" -> ${delivery.body?.disposition ?? 'OK'}.`,
@@ -306,7 +320,7 @@ export const App: React.FC = () => {
       setSnapshot(res.snapshot);
       setLoanFeedback({
         tone: 'ok',
-        text: `Quoted ${formatUsdFromCents(res.quote.usdAmountCents)} = ${formatBtcFromSats(res.quote.requiredSats)} at BTC ${formatUsdFromCents(res.quote.btcSpotCentsSnapshot)} (hash ${res.quote.quoteHash}).`,
+        text: `Quoted ${formatUsdFromCents(res.quote.usdAmountCents)} = ${formatBtcFromSats(res.quote.requiredSats)} at BTC ${formatUsdFromCents(res.quote.btcSpotCentsSnapshot)}.`,
       });
     } catch (err) {
       setLoanFeedback({ tone: 'err', text: err instanceof Error ? err.message : 'Quote failed.' });
@@ -327,7 +341,7 @@ export const App: React.FC = () => {
       setSnapshot(res.snapshot);
       setLoanFeedback({
         tone: 'ok',
-        text: `Reserved ${formatBtcFromSats(res.quote.requiredSats)} hold for ${res.quote.id}. Check Screen 1 to see sweepable BTC reduced immediately.`,
+        text: `Reserved ${formatBtcFromSats(res.quote.requiredSats)} for this payment. Your available withdrawal balance has changed.`,
       });
     } catch (err) {
       await loadSnapshot();
@@ -349,8 +363,8 @@ export const App: React.FC = () => {
       setLoanFeedback({
         tone: 'ok',
         text: res.idempotentReplay
-          ? `Idempotent replay confirmed for ${id}: returned original completed payment with zero duplicate postings.`
-          : `Completed BTC-funded payment (${formatBtcFromSats(res.quote.requiredSats)} -> ${formatUsdFromCents(res.quote.usdAmountCents)}) via clearing accounts.`,
+          ? `Idempotent replay · Payment already completed. No additional funds moved.`
+          : `Paid ${formatUsdFromCents(res.quote.usdAmountCents)} with ${formatBtcFromSats(res.quote.requiredSats)}.`,
       });
     } catch (err) {
       await loadSnapshot();
@@ -386,171 +400,33 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <div className="proto-strip">
-        <div className="proto-strip-inner">
-          <span>
-            <span className="proto-badge">Independent prototype · simulated funds</span> · Strike
-            Portfolio Workbench · Local SQLite WAL double-entry ledger
-          </span>
-          <span className="proto-meta">
-            Loopback only · Zero live APIs, wallets, Lightning nodes, or bank connections
-          </span>
-        </div>
-      </div>
-
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="topbar-row">
-            <div className="brand">
-              <div className="brand-mark" aria-hidden="true">
-                S
-              </div>
-              <div>
-                <p className="brand-title">Strike Portfolio Workbench</p>
-                <p className="brand-sub">
-                  Auto-Withdrawal Preview · Send Globally Recovery · Loan Stress Preview
-                </p>
-              </div>
-            </div>
-
-            <div className="topbar-controls">
-              {snapshot && (
-                <>
-                  <span className="chip">
-                    <strong>{snapshot.simulation.memberName}</strong>
-                    <span className="mono">{snapshot.simulation.memberHandle}</span>
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setShowLedger((v) => !v)}
-                    aria-expanded={showLedger}
-                  >
-                    {snapshot.ledger.allPostingsBalanced ? 'Ledger Balanced ✓' : 'Ledger Error'}
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={handleReset}
-              >
-                Reset Demo
-              </button>
+      <header className="masthead">
+        <div className="mast-inner">
+          <div className="wordmark">
+            <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true" fill="currentColor">
+              <path d="M3 9h14L8 25H0zm17 0h7L17 27h-7zm10 0h6L26 27h-6z"/>
+            </svg>
+            <div><strong>Strike <span>Workbench</span></strong>
+              <small>Independent prototype · simulated funds</small>
             </div>
           </div>
-
-          <nav
-            className="tab-nav"
-            role="tablist"
-            aria-label="Workbench screens"
-            onKeyDown={handleTabKeyDown}
-          >
-            <button
-              id="tab-autowithdraw"
-              role="tab"
-              type="button"
-              className="tab-btn"
-              aria-selected={activeTab === 'autowithdraw'}
-              aria-controls="panel-autowithdraw"
-              onClick={() => selectTab('autowithdraw')}
-            >
-              1. Auto-Withdrawal Preview
-            </button>
-            <button
-              id="tab-sendglobally"
-              role="tab"
-              type="button"
-              className="tab-btn"
-              aria-selected={activeTab === 'sendglobally'}
-              aria-controls="panel-sendglobally"
-              onClick={() => selectTab('sendglobally')}
-            >
-              2. Send Globally Transfer Recovery
-            </button>
-            <button
-              id="tab-loans"
-              role="tab"
-              type="button"
-              className="tab-btn"
-              aria-selected={activeTab === 'loans'}
-              aria-controls="panel-loans"
-              onClick={() => selectTab('loans')}
-            >
-              3. Loan Stress Preview
-            </button>
+          <nav className="nav" role="tablist" aria-label="Payment tools" onKeyDown={handleTabKeyDown}>
+            {TABS.map(tab => <button type="button" role="tab" id={'tab-' + tab} key={tab}
+              tabIndex={activeTab === tab ? 0 : -1}
+              aria-selected={activeTab === tab} aria-controls={'panel-' + tab}
+              onClick={() => selectTab(tab)}>{titles[tab]}</button>)}
           </nav>
+          <div className="mast-actions">
+            {snapshot && <button type="button" className="audit" aria-expanded={showLedger}
+              onClick={() => setShowLedger(v => !v)}>
+              <i data-balanced={snapshot.ledger.allPostingsBalanced} />
+              {snapshot.ledger.allPostingsBalanced ? 'Ledger balanced' : 'Ledger error'}
+            </button>}
+            <button type="button" className="btn btn-secondary reset" aria-label="Reset Demo"
+              disabled={busy} onClick={handleReset}>Reset demo</button>
+          </div>
         </div>
       </header>
-
-      {/* Simulation Clock & Live Market Utility Strip */}
-      {snapshot && (
-        <div className="sim-bar" aria-label="Simulation clock and spot price controls">
-          <div className="sim-bar-inner">
-            <div className="row">
-              <span className="mono">
-                <strong>Sim Clock:</strong>{' '}
-                {snapshot.simulation.clockIso.slice(0, 16).replace('T', ' ')} UTC
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleAdvanceClock(20)}
-              >
-                +20m
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleAdvanceClock(60)}
-              >
-                +1h
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleAdvanceClock(5 * 24 * 60)}
-              >
-                +5d
-              </button>
-            </div>
-
-            <div className="row">
-              <span className="mono">
-                <strong>BTC Spot:</strong> {formatUsdFromCents(snapshot.simulation.btcUsdCents)}
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleSetBtcPrice(9_000_000)}
-              >
-                $90k
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleSetBtcPrice(8_200_000)}
-              >
-                $82k
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                onClick={() => handleSetBtcPrice(7_000_000)}
-              >
-                $70k
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       <main className="main">
         {globalError && (
@@ -619,10 +495,12 @@ export const App: React.FC = () => {
         {loading || !snapshot ? (
           <div className="panel">Loading Strike Portfolio Workbench…</div>
         ) : (
-          <>
+          <React.Fragment key={epoch}>
             {activeTab === 'autowithdraw' && (
               <div id="panel-autowithdraw" role="tabpanel" aria-labelledby="tab-autowithdraw">
                 <AutoWithdrawalView
+                  clockIso={snapshot.simulation.clockIso}
+                  onAdvanceMinutes={handleAdvanceClock}
                   preview={snapshot.autoWithdrawal}
                   busy={busy}
                   feedback={awFeedback}
@@ -653,8 +531,7 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {activeTab === 'loans' && (
-              <div id="panel-loans" role="tabpanel" aria-labelledby="tab-loans">
+              <div id="panel-loans" hidden={activeTab !== 'loans'} role="tabpanel" aria-labelledby="tab-loans">
                 <LoanStressView
                   loans={snapshot.loans}
                   btcUsdCents={snapshot.simulation.btcUsdCents}
@@ -669,9 +546,23 @@ export const App: React.FC = () => {
                   onNavigateTab={selectTab}
                 />
               </div>
-            )}
-          </>
+          </React.Fragment>
         )}
+        {snapshot && <footer className="sim-tools">
+          <div className="row">
+            <span>Simulation</span>
+            <time dateTime={snapshot.simulation.clockIso}>{snapshot.simulation.clockIso.slice(0, 16).replace('T', ' ')} UTC</time>
+            {activeTab !== 'sendglobally' && [20, 60, 720, 1440].map(min =>
+              <button className="btn btn-secondary btn-sm" disabled={busy} key={min}
+                onClick={() => handleAdvanceClock(min)}>{min < 60 ? '+20m' : '+' + min / 60 + 'h'}</button>)}
+          </div>
+          <div className="row">
+            <span>Payment rate</span><b>{formatUsdFromCents(snapshot.simulation.btcUsdCents)}</b>
+            {[90,82,70].map(price => <button type="button" key={price}
+              className="btn btn-secondary btn-sm" aria-pressed={snapshot.simulation.btcUsdCents === price * 100000}
+              disabled={busy} onClick={() => handleSetBtcPrice(price * 100000)}>${price}k</button>)}
+          </div>
+        </footer>}
       </main>
     </div>
   );

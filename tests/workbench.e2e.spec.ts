@@ -6,7 +6,7 @@ import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { StrikeWorkbenchStore } from '../src/server/db.js';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
-const SCREENSHOT_DIR = path.join(PROJECT_ROOT, 'docs', 'screenshots');
+const SCREENSHOT_DIR = path.join(PROJECT_ROOT, 'test-results', 'screenshots');
 const API_PORT = 4297;
 const PARTNER_PORT = 4298;
 const BASE_URL = `http://127.0.0.1:${API_PORT}`;
@@ -117,11 +117,11 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
   test('Screen 1 — Auto-Withdrawal Preview: waiting state, 2-worker OS race, destination pinning, 5-day delay, and hold release', async ({
     browser,
   }) => {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 810 } });
     const page = await context.newPage();
     const guards = attachStrictLocalGuards(context, page);
 
-    await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page.goto(BASE_URL + '/?tab=autowithdraw', { waitUntil: 'networkidle' });
     await page.getByRole('button', { name: 'Reset Demo' }).click();
     await expect(page.getByText('Independent prototype · simulated funds')).toBeVisible();
 
@@ -129,12 +129,12 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     await expect(page.getByTestId('aw-displayed-btc')).toHaveText('₿0.12500000');
     await expect(page.getByTestId('aw-pending-btc')).toHaveText('₿0.04000000');
     await expect(page.getByTestId('aw-available-btc')).toHaveText('₿0.08500000');
-    await expect(page.getByText('WAITING_FOR_SETTLEMENT')).toBeVisible();
+    await expect(page.getByTestId('aw-status')).toHaveAttribute('data-state', 'WAITING_FOR_SETTLEMENT');
 
     // Settle deposit & race 2 independent SQLite WAL worker processes
     await page.getByRole('button', { name: /Settle Deposit & Run 2 Concurrent Workers/i }).click();
-    await expect(page.getByText('Two-Worker Concurrency Proof (dep_btc_01)')).toBeVisible();
-    await expect(page.getByText('Created: 1 · Final Available: ₿0.02500000')).toBeVisible();
+    await expect(page.getByTestId('aw-race')).toBeVisible();
+    await expect(page.getByTestId('aw-created')).toHaveText('1 withdrawal');
     await expect(page.getByTestId('withdrawal-card-QUEUED')).toBeVisible();
 
     // Verify SQLite persisted state directly
@@ -150,15 +150,15 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '1-autowithdrawal-worker-race.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     // Change default destination while sweep is queued -> pauses with original destination pinned!
     await page.getByRole('button', { name: 'Switch Default to Hardware Multisig #2' }).click();
     await expect(page.getByTestId('withdrawal-card-PAUSED_DESTINATION_CHANGED')).toBeVisible();
-    await expect(page.getByText('PAUSED_DESTINATION_REVIEW')).toBeVisible();
+    await expect(page.getByTestId('aw-status')).toHaveAttribute('data-state', 'PAUSED_DESTINATION_REVIEW');
     await expect(page.getByTestId('withdrawal-card-PAUSED_DESTINATION_CHANGED')).toContainText(
-      'Bitkey Cold Vault #1'
+      'Hardware Wallet #1'
     );
 
     readDb((store) => {
@@ -169,7 +169,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '2-autowithdrawal-paused-pinned.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     // Add new address -> 5-day security delay -> advance +5 days -> becomes eligible
@@ -197,13 +197,13 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
   test('Screen 2 — Send Globally Transfer Recovery: silence escalation, blocked actions, HMAC webhooks, late confirmation, and verified refund', async ({
     browser,
   }) => {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 810 } });
     const page = await context.newPage();
     const guards = attachStrictLocalGuards(context, page);
 
-    await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page.goto(BASE_URL + '/?tab=autowithdraw', { waitUntil: 'networkidle' });
     await page.getByRole('button', { name: 'Reset Demo' }).click();
-    await page.getByRole('tab', { name: /2\. Send Globally Transfer Recovery/i }).click();
+    await page.getByRole('tab', { name: 'Send Globally' }).click();
 
     // Transfer 1: SG-2026-88412 ($500 -> ₱29,000)
     await page.getByRole('button', { name: 'Clock +20m (Past Estimate)' }).click();
@@ -217,6 +217,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     );
 
     // Reconcile while partner silent
+    await page.getByRole('button', { name: 'Operations', exact: true }).click();
     await page.getByRole('button', { name: 'Reconcile via Partner Status API' }).click();
     await expect(page.getByText(/PARTNER_STILL_SILENT_OUTCOME_UNKNOWN/i)).toBeVisible();
 
@@ -258,7 +259,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '3-send-globally-late-confirm.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     // Dedicated refund path on Transfer 2: SG-2026-88499 ($250 -> ₱14,500)
@@ -283,7 +284,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '4-send-globally-refund-verified.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     expect(guards.outboundRequests).toEqual([]);
@@ -295,7 +296,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
   test('Screen 3 — Loan Stress Preview: dual-loan replay, two-tab stale quote rejection, cross-screen hold on Screen 1, and idempotent completion', async ({
     browser,
   }) => {
-    const context1 = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    const context1 = await browser.newContext({ viewport: { width: 1440, height: 810 } });
     const page1 = await context1.newPage();
     const guards1 = attachStrictLocalGuards(context1, page1);
 
@@ -304,7 +305,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     const guards2 = attachStrictLocalGuards(context2, page2);
 
     // Prepare settled 12.5M sats so Screen 1 clearly shows HELD_BY_LOAN_RESERVATION after hold
-    await page1.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page1.goto(BASE_URL + '/?tab=autowithdraw', { waitUntil: 'networkidle' });
     await page1.getByRole('button', { name: 'Reset Demo' }).click();
     await page1.getByRole('button', { name: /Settle Deposit & Run 2 Concurrent Workers/i }).click();
     await expect(page1.getByTestId('withdrawal-card-QUEUED')).toBeVisible();
@@ -312,7 +313,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     await expect(page1.getByTestId('aw-available-btc')).toHaveText('₿0.12500000');
 
     // Switch to Screen 3
-    await page1.getByRole('tab', { name: /3\. Loan Stress Preview/i }).click();
+    await page1.getByRole('tab', { name: 'Loans' }).click();
 
     // Verify Day 5 -30% BTC shock divergence (Standard Margin Call vs Volatility-Proof Active)
     await expect(page1.getByText('70% Margin Call (72h)')).toBeVisible();
@@ -362,25 +363,25 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
     await page1.screenshot({
       path: path.join(SCREENSHOT_DIR, '5-loan-stress-replay-and-hold.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     // Switch to Screen 1 -> verify active loan hold immediately lowers sweepable/eligible BTC!
-    await page1.getByRole('button', { name: 'View Hold Impact on Screen 1' }).click();
+    await page1.getByRole('button', { name: 'View withdrawal impact' }).click();
     await expect(page1.getByTestId('aw-loan-hold-btc')).toHaveText('₿0.03292683');
-    await expect(page1.getByText('HELD_BY_LOAN_RESERVATION')).toBeVisible();
+    await expect(page1.getByTestId('aw-status')).toHaveAttribute('data-state', 'HELD_BY_LOAN_RESERVATION');
 
     await page1.screenshot({
       path: path.join(SCREENSHOT_DIR, '6-autowithdraw-with-loan-hold.png'),
-      fullPage: true,
+      fullPage: true, animations: "disabled",
     });
 
     // Return to Screen 3, complete payment, and replay completion idempotently
-    await page1.getByRole('tab', { name: /3\. Loan Stress Preview/i }).click();
-    await page1.getByRole('button', { name: 'Complete Payment (Idempotent)' }).click();
+    await page1.getByRole('tab', { name: 'Loans' }).click();
+    await page1.getByRole('button', { name: 'Complete payment' }).click();
     await expect(page1.getByTestId('loan-quote-status')).toHaveText('COMPLETED');
 
-    await page1.getByRole('button', { name: 'Replay Complete Payment (Idempotent Check)' }).click();
+    await page1.getByRole('button', { name: 'Replay payment' }).click();
     await expect(page1.getByText(/Idempotent replay/i)).toBeVisible();
 
     readDb((store) => {
@@ -401,11 +402,66 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     await context1.close();
   });
 
+  test('Conflicting partner outcomes freeze the refund and keep the customer informed', async ({ page }) => {
+    await page.goto(BASE_URL);
+    const click = (name: string | RegExp) => page.getByRole('button', { name }).click();
+    await click('Reset Demo');
+    await click('Operations');
+    await click(/SG-2026-88499/);
+    await click(/Confirm Non-Delivery & Fund Refund/);
+    await expect(page.getByTestId('sg-title')).toHaveText('Refund ready');
+    await click(/Emit Late PAYOUT_CONFIRMED/);
+    await expect(page.getByTestId('sg-title')).toHaveText('Under review');
+    await expect(page.getByRole('button', { name: 'Issue Verified Refund' })).toHaveCount(0);
+    await click('Customer');
+    await expect(page.getByText(/Both payout and refund are on hold/)).toBeVisible();
+    await page.reload();
+    await click(/SG-2026-88499/);
+    await expect(page.getByTestId('sg-title')).toHaveText('Under review');
+  });
+
+  test('Equal-principal comparison responds to the slider and survives tab changes', async ({ page }) => {
+    await page.setViewportSize({width: 1280, height: 720});
+    await page.goto(BASE_URL + '/?tab=loans');
+    await page.getByRole('button', {name: 'Equal loans'}).click();
+    const slider = page.getByRole('slider', {name: 'Simulated Bitcoin price'});
+    await expect(slider).toBeInViewport({ratio:1});
+    await slider.press('End');
+    await expect(page.getByTestId('loan-standard')).toContainText('40.00%');
+    await page.getByRole('button', {name: '−45%'}).click();
+    for (const testId of ['loan-standard', 'loan-protected']) {
+      await expect(page.getByTestId(testId)).toContainText('72.73%');
+    }
+    await expect(page.getByTestId('loan-standard')).toContainText('Margin Call');
+    await expect(page.getByTestId('loan-protected')).toContainText('Active');
+    await page.getByRole('tab', {name:'Withdrawals'}).click();
+    await page.getByRole('tab', {name:'Loans'}).click();
+    await expect(slider).toHaveValue('55000');
+  });
+
+  test('Withdrawal countdown moves to the simulated broadcast exactly once', async ({ page }) => {
+    await page.goto(BASE_URL + '/?tab=autowithdraw');
+    const click = (name: string | RegExp) => page.getByRole('button', { name }).click();
+    await click('Reset Demo');
+    await expect(page.getByTestId('aw-after-keep')).toHaveText('₿0.06000000');
+    await expect(page.getByTestId('aw-sweepable-btc')).toHaveText('₿0.00000000');
+    await expect(page.getByTestId('aw-projected')).toHaveText('₿0.10000000');
+    await click(/Settle Deposit & Run 2 Concurrent Workers/i);
+    await expect(page.getByTestId('aw-cancel-countdown')).toHaveText('12h');
+    await click('Advance to 12h');
+    await expect(page.getByTestId('aw-broadcast-countdown')).toHaveText('In 12h');
+    await click('Advance to 24h');
+    await expect(page.getByTestId('withdrawal-card-BROADCAST_SIMULATED')).toBeVisible();
+    await expect(page.getByTestId('aw-reserved-btc')).toHaveText('₿0.00000000');
+    expect(readDb(store => store.getAccountBalance('system:btc:onchain_outbox','BTC'))).toBe(10_000_000);
+  });
+
   test('Responsive reflow (1440px, 768px, 390px) and keyboard navigation across all three screens', async ({
     browser,
   }) => {
     const viewports = [
-      { width: 1440, height: 900 },
+      { width: 1440, height: 810 },
+      { width: 1280, height: 720 },
       { width: 768, height: 1024 },
       { width: 390, height: 844 },
     ];
@@ -421,8 +477,8 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
       }
 
       // Keyboard roving tab navigation check
-      await page.locator('#tab-autowithdraw').focus();
-      await expect(page.locator('#tab-autowithdraw')).toBeFocused();
+      await page.locator('#tab-sendglobally').focus();
+      await expect(page.locator('#tab-sendglobally')).toBeFocused();
 
       // Check 0px horizontal overflow on Screen 1
       let overflow = await page.evaluate(
@@ -432,15 +488,15 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
       if (vp.width === 390) {
         await page.screenshot({
-          path: path.join(SCREENSHOT_DIR, '7-mobile-390px-autowithdrawal.png'),
-          fullPage: true,
+          path: path.join(SCREENSHOT_DIR, '7-mobile-transfer.png'),
+          fullPage: true, animations: "disabled",
         });
       }
 
       // ArrowRight -> Screen 2
       await page.keyboard.press('ArrowRight');
-      await expect(page.locator('#tab-sendglobally')).toBeFocused();
-      await expect(page.locator('#tab-sendglobally')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.locator('#tab-autowithdraw')).toBeFocused();
+      await expect(page.locator('#tab-autowithdraw')).toHaveAttribute('aria-selected', 'true');
       overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth
       );
@@ -457,7 +513,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
 
       // ArrowLeft -> back to Screen 2
       await page.keyboard.press('ArrowLeft');
-      await expect(page.locator('#tab-sendglobally')).toBeFocused();
+      await expect(page.locator('#tab-autowithdraw')).toBeFocused();
 
       expect(guards.outboundRequests).toEqual([]);
       expect(guards.consoleErrors).toEqual([]);
@@ -466,10 +522,10 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     }
   });
 
-  test('Continuous recording runbook dry run — single Reset Demo with no resets between Screens 1, 2, and 3', async ({
+  test('Shared ledger across transfers, withdrawals and loans without an intervening reset', async ({
     browser,
   }) => {
-    const context1 = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    const context1 = await browser.newContext({ viewport: { width: 1440, height: 810 } });
     const page1 = await context1.newPage();
     const guards1 = attachStrictLocalGuards(context1, page1);
 
@@ -482,26 +538,8 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     await page1.getByRole('button', { name: 'Reset Demo' }).click();
     await expect(page1.getByText('2026-12-09 10:00 UTC')).toBeVisible();
 
-    // --- STEP 1: Auto-Withdrawal Preview (skip +5d advance so clock stays at 10:00 UTC) ---
-    await expect(page1.getByText('WAITING_FOR_SETTLEMENT')).toBeVisible();
-    await page1.getByRole('button', { name: /Settle Deposit & Run 2 Concurrent Workers/i }).click();
-    await expect(page1.getByText('Created: 1 · Final Available: ₿0.02500000')).toBeVisible();
-
-    await page1.getByRole('button', { name: 'Switch Default to Hardware Multisig #2' }).click();
-    await expect(page1.getByTestId('withdrawal-card-PAUSED_DESTINATION_CHANGED')).toBeVisible();
-
-    // Show new address locked (120h left) — intentionally do NOT advance +5 days
-    await page1.getByRole('button', { name: 'Add Address (5-Day Delay)' }).click();
-    await expect(page1.getByText('Locked (120h left)')).toBeVisible();
-    await expect(page1.getByText('2026-12-09 10:00 UTC')).toBeVisible();
-
-    // Keep settled deposit + canceled sweep (0.125 BTC available settled) for Step 3
-    await page1.getByRole('button', { name: 'Cancel & Release Hold' }).click();
-    await expect(page1.getByTestId('aw-available-btc')).toHaveText('₿0.12500000');
-    await expect(page1.getByTestId('aw-sweepable-btc')).toHaveText('₿0.10000000');
-
-    // --- STEP 2: Send Globally Transfer Recovery (NO RESET!) ---
-    await page1.getByRole('tab', { name: /2\. Send Globally Transfer Recovery/i }).click();
+    // Start with a transfer before its delivery estimate.
+    await page1.getByRole('tab', { name: 'Send Globally' }).click();
 
     // Verify transfer is NOT yet escalated — still dispatched before 10:05 UTC estimate!
     await expect(page1.getByTestId('sg-effective-status')).toContainText(
@@ -523,6 +561,7 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     );
 
     // Reconcile, blocked actions, invalid HMAC, late confirm, duplicate, stale pending
+    await page1.getByRole('button', { name: 'Operations', exact: true }).click();
     await page1.getByRole('button', { name: 'Reconcile via Partner Status API' }).click();
     await page1.getByRole('button', { name: 'Attempt Second Payout (Blocked)' }).click();
     await page1.getByRole('button', { name: 'Attempt Refund (Blocked Until Eligible)' }).click();
@@ -546,8 +585,27 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
       'Verified Refund Issued (Terminal)'
     );
 
+    await page1.getByRole('tab', {name:'Withdrawals'}).click();
+    // The same clock carries over into withdrawals.
+    await expect(page1.getByTestId('aw-status')).toHaveAttribute('data-state', 'WAITING_FOR_SETTLEMENT');
+    await page1.getByRole('button', { name: /Settle Deposit & Run 2 Concurrent Workers/i }).click();
+    await expect(page1.getByTestId('aw-created')).toHaveText('1 withdrawal');
+
+    await page1.getByRole('button', { name: 'Switch Default to Hardware Multisig #2' }).click();
+    await expect(page1.getByTestId('withdrawal-card-PAUSED_DESTINATION_CHANGED')).toBeVisible();
+
+    // Show new address locked (120h left) — intentionally do NOT advance +5 days
+    await page1.getByRole('button', { name: 'Add Address (5-Day Delay)' }).click();
+    await expect(page1.getByText('Locked (120h left)')).toBeVisible();
+    await expect(page1.getByText('2026-12-09 11:20 UTC')).toBeVisible();
+
+    // Keep settled deposit + canceled sweep (0.125 BTC available settled) for Step 3
+    await page1.getByRole('button', { name: 'Cancel & Release Hold' }).click();
+    await expect(page1.getByTestId('aw-available-btc')).toHaveText('₿0.12500000');
+    await expect(page1.getByTestId('aw-sweepable-btc')).toHaveText('₿0.10000000');
+
     // --- STEP 3: Loan Stress Preview & Cross-Screen Hold (NO RESET!) ---
-    await page1.getByRole('tab', { name: /3\. Loan Stress Preview/i }).click();
+    await page1.getByRole('tab', { name: 'Loans' }).click();
     await expect(page1.getByText('70% Margin Call (72h)')).toBeVisible();
 
     const usdInput = page1.getByLabel('Simulated BTC-funded payment USD amount');
@@ -568,17 +626,17 @@ test.describe.serial('Strike Portfolio Workbench — Production Build E2E & Inva
     await page1.getByRole('button', { name: 'Reserve BTC Hold' }).click();
     await expect(page1.getByTestId('loan-quote-status')).toHaveText('RESERVED');
 
-    await page1.getByRole('button', { name: 'View Hold Impact on Screen 1' }).click();
+    await page1.getByRole('button', { name: 'View withdrawal impact' }).click();
     await expect(page1.getByTestId('aw-loan-hold-btc')).toHaveText('₿0.03292683');
     await expect(page1.getByTestId('aw-available-btc')).toHaveText('₿0.09207317');
-    await expect(page1.getByTestId('aw-sweepable-btc')).toHaveText('₿0.06707317');
-    await expect(page1.getByText('HELD_BY_LOAN_RESERVATION')).toBeVisible();
+    await expect(page1.getByTestId('aw-sweepable-btc')).toHaveText('₿0.00000000');
+    await expect(page1.getByTestId('aw-status')).toHaveAttribute('data-state', 'HELD_BY_LOAN_RESERVATION');
 
     // Complete payment idempotently and assert balanced ledger across all 3 assets
-    await page1.getByRole('tab', { name: /3\. Loan Stress Preview/i }).click();
-    await page1.getByRole('button', { name: 'Complete Payment (Idempotent)' }).click();
+    await page1.getByRole('tab', { name: 'Loans' }).click();
+    await page1.getByRole('button', { name: 'Complete payment' }).click();
     await expect(page1.getByTestId('loan-quote-status')).toHaveText('COMPLETED');
-    await page1.getByRole('button', { name: 'Replay Complete Payment (Idempotent Check)' }).click();
+    await page1.getByRole('button', { name: 'Replay payment' }).click();
     await expect(page1.getByText(/Idempotent replay/i)).toBeVisible();
 
     readDb((store) => {

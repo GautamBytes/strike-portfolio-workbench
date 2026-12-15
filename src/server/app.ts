@@ -235,7 +235,10 @@ export function createApp(
       }
       const partnerState = (await resp.json()) as PartnerPayoutState;
 
-      let reconciledDisposition = 'PARTNER_STILL_SILENT_OUTCOME_UNKNOWN';
+      let reconciledDisposition = tx.terminalOutcome !== 'NONE' ? 'IGNORED_TERMINAL_STATE_IMMUTABLE'
+        : tx.status === 'FAILED_REFUND_ELIGIBLE' ? 'APPLIED_FAILED_REFUND_ELIGIBLE'
+        : tx.status === 'PAYOUT_CONFLICT_REVIEW' ? 'PAYOUT_CONFLICT_REVIEW'
+        : 'PARTNER_STILL_SILENT_OUTCOME_UNKNOWN';
       if (partnerState.status === 'CONFIRMED_PAYOUT' && tx.terminalOutcome === 'NONE') {
         const payload = JSON.stringify({
           partnerEventId:

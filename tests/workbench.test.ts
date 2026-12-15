@@ -190,6 +190,7 @@ describe('Screen 1 — Auto-Withdrawal Preview, worker concurrency race, pinning
       expect(created.outcome).toBe('CREATED_RESERVATION');
       const wdId = created.withdrawalId!;
 
+      store.updateAutoWithdrawalRule({ defaultDestinationId: 'dest_cold_02' });
       // Add a new hardware address -> unavailable until exact 5-day (7200 min) delay passes
       const added = store.addDestination('Coldcard Q Backup', 'bc1q0newbackupaddress999888777666555444333');
       expect(added.destination.isEligibleNow).toBe(false);
@@ -209,8 +210,7 @@ describe('Screen 1 — Auto-Withdrawal Preview, worker concurrency race, pinning
         .destinations.find((d) => d.id === added.destination.id)!;
       expect(dest.isEligibleNow).toBe(true);
 
-      // Change default destination while withdrawal is QUEUED -> must NOT silently redirect!
-      store.updateAutoWithdrawalRule({ defaultDestinationId: 'dest_cold_02' });
+      // A paused withdrawal stays pinned even after its original broadcast deadline.
       const preview = store.getAutoWithdrawalPreview();
       const wd = preview.withdrawals.find((w) => w.id === wdId)!;
       expect(wd.status).toBe('PAUSED_DESTINATION_CHANGED');
@@ -262,6 +262,7 @@ describe('Screen 1 — Auto-Withdrawal Preview, worker concurrency race, pinning
       expect(created.outcome).toBe('CREATED_RESERVATION');
       const wdId = created.withdrawalId!;
 
+      store.advanceClock(720);
       const b1 = store.broadcastAutoWithdrawal(wdId, {
         idempotencyKey: 'bcast-valid-1',
         confirmPinnedDestination: false,
@@ -567,13 +568,13 @@ describe('Screen 3 — Loan Stress Preview boundaries, stale quote rejection, an
           btcUsdCents: 10_000_000,
         },
         {
-          // Standard principal $100k, collateral 2 BTC. At $76,923.08 => collateral $153,846.16 => LTV = 65.00%
+          // Standard principal $100k, collateral 2 BTC. Just above the 65% warning threshold
           id: 'warn65',
           day: 1,
           timestampIso: '2026-12-02T00:00:00Z',
           type: 'PRICE_CHANGE',
-          label: 'Exact 65% LTV',
-          btcUsdCents: 7_692_308,
+          label: 'Just above 65% LTV',
+          btcUsdCents: 7_692_307,
         },
         {
           // At $71,428.57 => collateral $142,857.14 => LTV = 70.00%
@@ -706,7 +707,7 @@ describe('Screen 3 — Loan Stress Preview boundaries, stale quote rejection, an
       const awPreview = store.getAutoWithdrawalPreview();
       expect(awPreview.activeLoanHoldSats).toBe(3_000_000);
       expect(awPreview.availableSettledSats).toBe(9_500_000); // Below 10,000,000 threshold!
-      expect(awPreview.sweepableNowSats).toBe(7_000_000);
+      expect(awPreview.sweepableNowSats).toBe(0);
       expect(awPreview.stateCode).toBe('HELD_BY_LOAN_RESERVATION');
 
       // 3. Complete payment TWICE with same idempotency key -> executes ONCE!

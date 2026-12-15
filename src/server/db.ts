@@ -33,7 +33,9 @@ import type {
 } from '../shared/types.js';
 import { simulateLoanStressReplay } from './loanEngine.js';
 
-export const DEFAULT_PARTNER_WEBHOOK_SECRET = 'strike-local-partner-hmac-secret-dev';
+export const DEFAULT_PARTNER_WEBHOOK_SECRET = crypto.randomBytes(32).toString("hex");
+const CANCEL_MS = 12 * 60 * 60 * 1000;
+const BROADCAST_MS = 24 * 60 * 60 * 1000;
 export const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
 export const QUOTE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -580,7 +582,7 @@ export class StrikeWorkbenchStore {
       );
       insertDest.run(
         'dest_cold_01',
-        'Bitkey Cold Vault #1',
+        'Hardware Wallet #1',
         'bc1q9x7v0l3k4n2p8m5w6r7t9y2u4i6o8p0vault01',
         '2026-11-20T10:00:00Z',
         '2026-11-25T10:00:00Z'
@@ -745,6 +747,14 @@ export class StrikeWorkbenchStore {
       this.db
         .prepare('UPDATE simulation_state SET clock_iso = ? WHERE id = 1')
         .run(nextIso);
+      // Advance unpaused reservations at their own deadlines even on multi-day jumps.
+      const queued = this.db.prepare("SELECT id, created_at_iso FROM auto_withdrawals WHERE status = 'QUEUED' ORDER BY created_at_iso").all();
+      for (const withdrawal of queued) {
+        const deadline = Date.parse(String(withdrawal.created_at_iso)) + BROADCAST_MS;
+        if (deadline <= Date.parse(nextIso)) {
+          this.broadcastInTransaction(String(withdrawal.id), false, new Date(deadline).toISOString());
+        }
+      }
       this.logAudit(
         'clock',
         'ADVANCE_CLOCK',
@@ -925,11 +935,13 @@ export class StrikeWorkbenchStore {
       updatedAtIso: String(w.updated_at_iso),
       broadcastTxId: w.broadcast_tx_id ? String(w.broadcast_tx_id) : null,
       triggeredByWorker: String(w.triggered_by_worker),
+      cancelUntilIso: new Date(Date.parse(String(w.created_at_iso)) + CANCEL_MS).toISOString(),
+      broadcastByIso: new Date(Date.parse(String(w.created_at_iso)) + BROADCAST_MS).toISOString(),
     }));
 
     const balances = this.getAccountBalances();
     const defaultDest = destinations.find((d) => d.id === rule.defaultDestinationId);
-    const sweepableNowSats = Math.max(0, balances.btcAvailableSettledSats - rule.keepAmountSats);
+    const afterKeepSats = Math.max(0, balances.btcAvailableSettledSats - rule.keepAmountSats);
     const activePaused = withdrawals.find((w) => w.status === 'PAUSED_DESTINATION_CHANGED');
     const activeQueued = withdrawals.find((w) => w.status === 'QUEUED');
 
@@ -950,7 +962,7 @@ export class StrikeWorkbenchStore {
         balances.btcLoanPaymentHoldSats > 0
           ? `; ${formatBtcFromSats(balances.btcLoanPaymentHoldSats)} separately held for loan payment`
           : ''
-      }). Ready for simulated on-chain broadcast after final balance & address check.`;
+      }). Reserved until the simulated broadcast or cancellation.`;
     } else if (defaultDest && !defaultDest.isEligibleNow) {
       stateCode = 'WAITING_DESTINATION_DELAY';
       headline = `Waiting — New address in 5-day security delay (${defaultDest.remainingDelayHours}h left)`;
@@ -962,7 +974,7 @@ export class StrikeWorkbenchStore {
     ) {
       stateCode = 'HELD_BY_LOAN_RESERVATION';
       headline = `Held back — Active loan payment hold reduces eligible BTC below threshold`;
-      explanation = `Settled BTC is ${formatBtcFromSats(balances.btcSettledTotalSats)}, but ${formatBtcFromSats(balances.btcLoanPaymentHoldSats)} is reserved for an executable Loan Payment on Screen 3. Available settled BTC (${formatBtcFromSats(balances.btcAvailableSettledSats)}) is below the ${formatBtcFromSats(rule.thresholdSats)} threshold.`;
+      explanation = `Settled BTC is ${formatBtcFromSats(balances.btcSettledTotalSats)}, but ${formatBtcFromSats(balances.btcLoanPaymentHoldSats)} is reserved for a loan payment. Available settled BTC (${formatBtcFromSats(balances.btcAvailableSettledSats)}) is below the ${formatBtcFromSats(rule.thresholdSats)} threshold.`;
     } else if (
       balances.btcDisplayedTotalSats >= rule.thresholdSats &&
       balances.btcAvailableSettledSats < rule.thresholdSats &&
@@ -976,8 +988,8 @@ export class StrikeWorkbenchStore {
       headline = `Waiting — Eligible BTC below ${formatBtcFromSats(rule.thresholdSats)} threshold`;
       explanation = `Available settled BTC is ${formatBtcFromSats(balances.btcAvailableSettledSats)} (${formatBtcFromSats(rule.thresholdSats - balances.btcAvailableSettledSats)} more needed to trigger an auto-withdrawal).`;
     } else {
-      stateCode = 'QUEUED_READY';
-      headline = `Eligible to sweep ${formatBtcFromSats(sweepableNowSats)} to ${defaultDest?.label ?? 'default destination'}`;
+      stateCode = 'ELIGIBLE';
+      headline = `Eligible to sweep ${formatBtcFromSats(afterKeepSats)} to ${defaultDest?.label ?? 'default destination'}`;
       explanation = `Available settled BTC (${formatBtcFromSats(balances.btcAvailableSettledSats)}) meets the ${formatBtcFromSats(rule.thresholdSats)} threshold. Keep amount (${formatBtcFromSats(rule.keepAmountSats)}) and loan holds (${formatBtcFromSats(balances.btcLoanPaymentHoldSats)}) remain untouched.`;
     }
 
@@ -994,7 +1006,7 @@ export class StrikeWorkbenchStore {
       activeAutoWithdrawHoldSats: balances.btcAutoWithdrawHoldSats,
       activeLoanHoldSats: balances.btcLoanPaymentHoldSats,
       eligibleForThresholdSats: balances.btcAvailableSettledSats,
-      sweepableNowSats,
+      sweepableNowSats: stateCode === 'ELIGIBLE' ? afterKeepSats : 0,
       stateCode,
       headline,
       explanation,
@@ -1493,6 +1505,82 @@ export class StrikeWorkbenchStore {
     return this.getSnapshot();
   }
 
+  private broadcastInTransaction(withdrawalId: string, confirmPinnedDestination: boolean, now: string) {
+    const wd = this.db
+      .prepare('SELECT * FROM auto_withdrawals WHERE id = ?')
+      .get(withdrawalId) as Record<string, unknown> | undefined;
+    if (!wd) {
+      throw new DomainError(404, 'WITHDRAWAL_NOT_FOUND', `Auto-withdrawal ${withdrawalId} not found.`);
+    }
+    if (wd.status === 'CANCELED') {
+      throw new DomainError(409, 'WITHDRAWAL_CANCELED', 'Cannot broadcast a canceled auto-withdrawal.');
+    }
+    if (wd.status === 'BROADCAST_SIMULATED') {
+      return { withdrawalId, broadcastTxId: String(wd.broadcast_tx_id) };
+    }
+    if (wd.status === 'PAUSED_DESTINATION_CHANGED' && !confirmPinnedDestination) {
+      throw new DomainError(
+        409,
+        'DESTINATION_REVIEW_REQUIRED',
+        'Queued sweep is paused due to a destination change. Explicitly confirm broadcast to the original pinned destination or cancel the sweep.'
+      );
+    }
+
+    // Recheck address eligibility & reserved funds right before simulated broadcast!
+    const destRow = this.db
+      .prepare('SELECT * FROM withdrawal_destinations WHERE id = ?')
+      .get(String(wd.destination_id_snapshot)) as Record<string, unknown> | undefined;
+    if (Date.parse(now) < Date.parse(String(wd.created_at_iso)) + CANCEL_MS) {
+      throw new DomainError(409, 'WITHDRAWAL_TOO_EARLY', 'The 12-hour cancellation window is still open.');
+    }
+    if (!destRow || Date.parse(now) < Date.parse(String(destRow.eligible_at_iso))) {
+      throw new DomainError(
+        409,
+        'DESTINATION_NOT_ELIGIBLE',
+        'Pinned destination address has not cleared the 5-day security delay.'
+      );
+    }
+
+    const amountSats = Number(wd.amount_sats);
+    const holdBal = this.getAccountBalance('member:btc:hold:autowithdraw', 'BTC');
+    if (holdBal < amountSats) {
+      throw new DomainError(
+        409,
+        'HOLD_BALANCE_MISMATCH',
+        `Auto-withdrawal hold balance (${holdBal}) is less than sweep amount (${amountSats}).`
+      );
+    }
+
+    const txid = `simtx_${sha256Hex(`${withdrawalId}:${now}`).slice(0, 24)}`;
+    this.postJournal({
+      category: 'AUTOWITHDRAW_BROADCAST',
+      memo: `Simulated on-chain broadcast ${txid} of ${formatBtcFromSats(amountSats)} to pinned address ${String(wd.destination_address_snapshot)}`,
+      referenceId: withdrawalId,
+      createdAtIso: now,
+      postings: [
+        { accountId: 'system:btc:onchain_outbox', asset: 'BTC', direction: 'DEBIT', amountMinor: amountSats },
+        { accountId: 'member:btc:hold:autowithdraw', asset: 'BTC', direction: 'CREDIT', amountMinor: amountSats },
+      ],
+    });
+
+    this.db
+      .prepare(
+        `UPDATE auto_withdrawals
+         SET status = 'BROADCAST_SIMULATED', broadcast_tx_id = ?, pause_reason = NULL, updated_at_iso = ?
+         WHERE id = ?`
+      )
+      .run(txid, now, withdrawalId);
+
+    this.logAudit(
+      'autowithdraw',
+      'BROADCAST_SIMULATED',
+      'OK',
+      `Broadcast ${withdrawalId} (${formatBtcFromSats(amountSats)}) to pinned ${String(wd.destination_label_snapshot)} (txid=${txid}).`,
+      now
+    );
+    return { withdrawalId, broadcastTxId: txid };
+  }
+
   broadcastAutoWithdrawal(
     withdrawalId: string,
     opts: { idempotencyKey: string; confirmPinnedDestination?: boolean }
@@ -1503,77 +1591,7 @@ export class StrikeWorkbenchStore {
         'BROADCAST_AUTOWITHDRAWAL',
         { withdrawalId, confirmPinnedDestination: Boolean(opts.confirmPinnedDestination) },
         () => {
-          const wd = this.db
-            .prepare('SELECT * FROM auto_withdrawals WHERE id = ?')
-            .get(withdrawalId) as Record<string, unknown> | undefined;
-          if (!wd) {
-            throw new DomainError(404, 'WITHDRAWAL_NOT_FOUND', `Auto-withdrawal ${withdrawalId} not found.`);
-          }
-          if (wd.status === 'CANCELED') {
-            throw new DomainError(409, 'WITHDRAWAL_CANCELED', 'Cannot broadcast a canceled auto-withdrawal.');
-          }
-          if (wd.status === 'BROADCAST_SIMULATED') {
-            return { withdrawalId, broadcastTxId: String(wd.broadcast_tx_id) };
-          }
-          if (wd.status === 'PAUSED_DESTINATION_CHANGED' && !opts.confirmPinnedDestination) {
-            throw new DomainError(
-              409,
-              'DESTINATION_REVIEW_REQUIRED',
-              'Queued sweep is paused due to a destination change. Explicitly confirm broadcast to the original pinned destination or cancel the sweep.'
-            );
-          }
-
-          // Recheck address eligibility & reserved funds right before simulated broadcast!
-          const destRow = this.db
-            .prepare('SELECT * FROM withdrawal_destinations WHERE id = ?')
-            .get(String(wd.destination_id_snapshot)) as Record<string, unknown> | undefined;
-          const now = this.getClockIso();
-          if (!destRow || Date.parse(now) < Date.parse(String(destRow.eligible_at_iso))) {
-            throw new DomainError(
-              409,
-              'DESTINATION_NOT_ELIGIBLE',
-              'Pinned destination address has not cleared the 5-day security delay.'
-            );
-          }
-
-          const amountSats = Number(wd.amount_sats);
-          const holdBal = this.getAccountBalance('member:btc:hold:autowithdraw', 'BTC');
-          if (holdBal < amountSats) {
-            throw new DomainError(
-              409,
-              'HOLD_BALANCE_MISMATCH',
-              `Auto-withdrawal hold balance (${holdBal}) is less than sweep amount (${amountSats}).`
-            );
-          }
-
-          const txid = `simtx_${sha256Hex(`${withdrawalId}:${now}`).slice(0, 24)}`;
-          this.postJournal({
-            category: 'AUTOWITHDRAW_BROADCAST',
-            memo: `Simulated on-chain broadcast ${txid} of ${formatBtcFromSats(amountSats)} to pinned address ${String(wd.destination_address_snapshot)}`,
-            referenceId: withdrawalId,
-            createdAtIso: now,
-            postings: [
-              { accountId: 'system:btc:onchain_outbox', asset: 'BTC', direction: 'DEBIT', amountMinor: amountSats },
-              { accountId: 'member:btc:hold:autowithdraw', asset: 'BTC', direction: 'CREDIT', amountMinor: amountSats },
-            ],
-          });
-
-          this.db
-            .prepare(
-              `UPDATE auto_withdrawals
-               SET status = 'BROADCAST_SIMULATED', broadcast_tx_id = ?, pause_reason = NULL, updated_at_iso = ?
-               WHERE id = ?`
-            )
-            .run(txid, now, withdrawalId);
-
-          this.logAudit(
-            'autowithdraw',
-            'BROADCAST_SIMULATED',
-            'OK',
-            `Broadcast ${withdrawalId} (${formatBtcFromSats(amountSats)}) to pinned ${String(wd.destination_label_snapshot)} (txid=${txid}).`,
-            now
-          );
-          return { withdrawalId, broadcastTxId: txid };
+          return this.broadcastInTransaction(withdrawalId, Boolean(opts.confirmPinnedDestination), this.getClockIso());
         }
       )
     );
@@ -1604,6 +1622,9 @@ export class StrikeWorkbenchStore {
 
         const amountSats = Number(wd.amount_sats);
         const now = this.getClockIso();
+        if (wd.status === 'QUEUED' && Date.parse(now) >= Date.parse(String(wd.created_at_iso)) + CANCEL_MS) {
+          throw new DomainError(409, 'CANCELLATION_CLOSED', 'The 12-hour cancellation window has closed.');
+        }
         this.postJournal({
           category: 'AUTOWITHDRAW_CANCEL_RELEASE',
           memo: `Canceled auto-withdrawal ${withdrawalId}; released ${formatBtcFromSats(amountSats)} hold back to available settled BTC`,
@@ -1749,6 +1770,30 @@ export class StrikeWorkbenchStore {
         return { transferId, accepted: false, disposition: 'IGNORED_TERMINAL_STATE_IMMUTABLE' };
       }
 
+      // Provider retries can have new IDs. A funded return has already consumed the escrow.
+      if (curStatus === 'FAILED_REFUND_ELIGIBLE' || curStatus === 'PAYOUT_CONFLICT_REVIEW') {
+        const conflict = parsed.eventType === 'PAYOUT_CONFIRMED' && curStatus === 'FAILED_REFUND_ELIGIBLE';
+        if (conflict) {
+          history.push({
+            timestampIso: now, fromStatus: curStatus, toStatus: 'PAYOUT_CONFLICT_REVIEW',
+            actor: 'partner_webhook', note: 'Payout reported after funds were returned. Hold the refund for review.',
+          });
+          this.db.prepare(
+            `UPDATE send_globally_transfers SET status = 'PAYOUT_CONFLICT_REVIEW',
+             partner_outcome_known = 0, non_delivery_confirmed = 0, stage_recipient_payout = 'AWAITING_CONFIRMATION',
+             last_verified_at_iso = ?, state_history_json = ? WHERE id = ?`
+          ).run(now, JSON.stringify(history), transferId);
+        }
+        const disposition = conflict || curStatus === 'PAYOUT_CONFLICT_REVIEW'
+          ? 'PAYOUT_CONFLICT_REVIEW' : 'IGNORED_AFTER_FUNDED_RETURN';
+        this.db.prepare(
+          `INSERT INTO partner_events (id, transfer_id, partner_event_id, event_type, signature_valid, accepted, disposition, received_at_iso, payload_summary)
+           VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)`
+        ).run(evtLogId, transferId, parsed.partnerEventId, parsed.eventType, disposition, now, payloadSummary);
+        this.logAudit('send_globally', disposition, 'BLOCKED', payloadSummary, now);
+        return { transferId, accepted: false, disposition };
+      }
+
       // 4. Process valid transition
       if (parsed.eventType === 'PAYOUT_CONFIRMED') {
         const phpCentavos = Number(txRow.payout_php_centavos);
@@ -1802,8 +1847,8 @@ export class StrikeWorkbenchStore {
       }
 
       if (parsed.eventType === 'PAYOUT_FAILED_NON_DELIVERY') {
-        const nonDelivery = Boolean(parsed.nonDeliveryConfirmed);
-        const funded = Boolean(parsed.recoverableFunded);
+        const nonDelivery = parsed.nonDeliveryConfirmed === true;
+        const funded = parsed.recoverableFunded === true;
         const phpCentavos = Number(txRow.payout_php_centavos);
         const usdCents = Number(txRow.sender_debit_usd_cents);
 

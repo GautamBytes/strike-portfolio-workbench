@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { formatBtcFromSats, formatSats } from '../../shared/format.js';
-import type { AutoWithdrawalPreview } from '../../shared/types.js';
+import { formatBtcFromSats as btc, formatSats } from '../../shared/format.js';
+import type { AutoWithdrawalPreview, WorkerRaceOutcome } from '../../shared/types.js';
+import './withdrawal.css';
 
 interface Props {
   preview: AutoWithdrawalPreview;
+  clockIso: string;
   busy: boolean;
   feedback: { tone: 'ok' | 'warn' | 'err'; text: string } | null;
   onSettleAndRace: () => Promise<void>;
@@ -12,498 +14,254 @@ interface Props {
   onBroadcast: (id: string, confirmPinned: boolean) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
   onAdvanceDays: (days: number) => Promise<void>;
+  onAdvanceMinutes: (minutes: number) => Promise<void>;
   onNavigateTab: (tab: 'autowithdraw' | 'sendglobally' | 'loans') => void;
 }
 
+const statusNames: Record<AutoWithdrawalPreview['stateCode'], string> = {
+  WAITING_FOR_SETTLEMENT: 'Waiting for settlement',
+  WAITING_BELOW_THRESHOLD: 'Below the threshold',
+  WAITING_DESTINATION_DELAY: 'Address on hold',
+  QUEUED_READY: 'Withdrawal queued',
+  PAUSED_DESTINATION_REVIEW: 'Withdrawal paused',
+  HELD_BY_LOAN_RESERVATION: 'Reserved for a loan',
+  ELIGIBLE: 'Ready to withdraw',
+};
+
+const workerLabels: Record<WorkerRaceOutcome['workers'][number]['outcome'], string> = {
+  CREATED_RESERVATION: 'Reserved once',
+  IDEMPOTENT_REPLAY: 'Duplicate skipped',
+  SKIPPED_BELOW_THRESHOLD: 'No reservation',
+  ERROR: 'Worker error',
+};
+
+const compact = (sats: number) => btc(sats).replace(/0+$/, '').replace(/\.$/, '');
+const duration = (mins: number) => [mins >= 60 && Math.floor(mins / 60) + 'h', mins % 60 > 0 && mins % 60 + 'm'].filter(Boolean).join(' ');
+
 export const AutoWithdrawalView: React.FC<Props> = ({
-  preview,
-  busy,
-  feedback,
-  onSettleAndRace,
-  onAddDestination,
-  onChangeDefaultDestination,
-  onBroadcast,
-  onCancel,
-  onAdvanceDays,
-  onNavigateTab,
+  preview, clockIso, busy, feedback, onSettleAndRace, onAddDestination,
+  onChangeDefaultDestination, onBroadcast, onCancel, onAdvanceDays, onAdvanceMinutes, onNavigateTab,
 }) => {
   const [newLabel, setNewLabel] = useState('New Cold Wallet #3');
   const [newAddr, setNewAddr] = useState('bc1qnewvault03syntheticdelay5days0000003');
+  const { displayedTotalSats, availableSettledSats, pendingSats, activeLoanHoldSats,
+    activeAutoWithdrawHoldSats, keepAmountSats, sweepableNowSats, stateCode, lastWorkerRace: race } = preview;
+  const { thresholdSats } = preview.rule;
+  const active = preview.withdrawals.find(w => w.status === 'QUEUED' || w.status === 'PAUSED_DESTINATION_CHANGED');
+  const paused = active?.status === 'PAUSED_DESTINATION_CHANGED';
+  const deposit = preview.deposits.find(d => d.status === 'PENDING');
+  const destination = preview.destinations.find(d => d.isDefault);
+  const alternate = preview.destinations.find(d => d.id === 'dest_cold_02' && !d.isDefault);
+  const remaining = (deadline: string) => Math.max(0, Math.ceil((Date.parse(deadline) - Date.parse(clockIso)) / 60_000));
+  const cancelMinutes = active ? remaining(active.cancelUntilIso) : 0;
+  const broadcastMinutes = active ? remaining(active.broadcastByIso) : 0;
+  const shortfall = Math.max(0, thresholdSats - availableSettledSats);
+  const projected = availableSettledSats + pendingSats;
+  const afterSettlement = projected >= thresholdSats ? projected - keepAmountSats : 0;
+  const scale = Math.max(displayedTotalSats, thresholdSats);
+  const segments = [
+    { label: 'Available', sats: availableSettledSats, id: 'available' },
+    { label: 'Pending', sats: pendingSats, id: 'pending' },
+    { label: 'Loan hold', sats: activeLoanHoldSats, id: 'loan-hold' },
+    { label: 'Withdrawal hold', sats: activeAutoWithdrawHoldSats, id: 'reserved' },
+  ];
 
-  const activeDeposit = preview.deposits.find((d) => d.status === 'PENDING');
-  const defaultDest = preview.destinations.find((d) => d.id === preview.rule.defaultDestinationId);
-
-  const bannerTone =
-    preview.stateCode === 'PAUSED_DESTINATION_REVIEW' ||
-    preview.stateCode === 'HELD_BY_LOAN_RESERVATION'
-      ? 'err'
-      : preview.stateCode === 'QUEUED_READY'
-        ? 'ok'
-        : 'warn';
-
-  const handleAddDestSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newLabel.trim() || !newAddr.trim()) return;
-    await onAddDestination(newLabel.trim(), newAddr.trim());
-    setNewLabel('Backup Cold Wallet #4');
-    setNewAddr(`bc1qnewvault${Math.floor(1000 + Math.random() * 8999)}syntheticdelay`);
+  const reasons: Record<AutoWithdrawalPreview['stateCode'], string> = {
+    WAITING_FOR_SETTLEMENT: `Your deposit has ${deposit?.confirmations} of ${deposit?.requiredConfirmations} confirmations. You need ${compact(shortfall)} more in settled funds.`,
+    WAITING_BELOW_THRESHOLD: `Another ${compact(shortfall)} must settle before your next withdrawal.`,
+    WAITING_DESTINATION_DELAY: `Your new destination unlocks in ${destination?.remainingDelayHours}h. No transfer can go there yet.`,
+    QUEUED_READY: `We reserved ${compact(activeAutoWithdrawHoldSats)} for ${active?.destinationLabelSnapshot}. The funds stay here until broadcast.`,
+    PAUSED_DESTINATION_REVIEW: `Your default changed to ${destination?.label}. This withdrawal still points to ${active?.destinationLabelSnapshot}.`,
+    HELD_BY_LOAN_RESERVATION: `Your loan payment reserved ${compact(activeLoanHoldSats)}. That leaves your available balance ${compact(shortfall)} below the threshold.`,
+    ELIGIBLE: `Your available balance meets the threshold. The next withdrawal will leave ${compact(keepAmountSats)} here.`,
   };
 
-  return (
-    <section aria-labelledby="aw-heading">
-      <div className="screen-header">
-        <div>
-          <p className="eyebrow">Screen 1 · Self-Custody Automation (Lead Demo)</p>
-          <h1 id="aw-heading" className="screen-title">
-            Auto-Withdrawal Preview
-          </h1>
-          <p className="screen-sub">
-            Separates pending deposits, keep amount, and active loan-payment holds so you can see
-            why a sweep is waiting or queued, prove concurrent workers reserve only once, and pin
-            destinations against silent redirection.
-          </p>
-        </div>
+  async function addAddress(event: React.FormEvent) {
+    event.preventDefault();
+    if (!newLabel.trim() || !newAddr.trim()) return;
+    await onAddDestination(newLabel.trim(), newAddr.trim());
+    const n = preview.destinations.length + 2;
+    setNewLabel(`Backup Cold Wallet #${n}`);
+    setNewAddr(`bc1qnewvault${n}syntheticdelay`);
+  }
 
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => onNavigateTab('loans')}
-        >
-          Inspect Loan Payment Hold (Screen 3)
+  return (
+    <section className="aw" aria-labelledby="aw-heading">
+      <div className="scene-head">
+        <div>
+          <h2 id="aw-heading">Auto-withdrawals</h2>
+          <p>Move bitcoin to your wallet when the available balance reaches {compact(thresholdSats)}.</p>
+        </div>
+        <button type="button" className="btn btn-secondary" onClick={() => onNavigateTab('loans')}>
+          {activeLoanHoldSats ? 'Return to loan payment' : 'View loans'}
         </button>
       </div>
-
-      {feedback && (
-        <div className={`feedback ${feedback.tone}`} role="status" aria-live="polite">
-          {feedback.text}
-        </div>
-      )}
-
-      {/* Balance Waterfall on Strike-Inspired Dark Panel */}
-      <div className="panel-dark" style={{ marginBottom: '18px' }}>
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: '12px' }}>
-          <div>
-            <h2 className="panel-title" style={{ color: '#FFFFFF' }}>
-              BTC Balance &amp; Sweep Eligibility Breakdown
-            </h2>
-            <p className="panel-desc" style={{ marginBottom: 0 }}>
-              Rule v{preview.rule.ruleVersion} · Threshold{' '}
-              <span className="mono">{formatBtcFromSats(preview.rule.thresholdSats)}</span> · Keep{' '}
-              <span className="mono">{formatBtcFromSats(preview.rule.keepAmountSats)}</span> ·
-              Default destination: <strong>{defaultDest?.label ?? 'None'}</strong>
-            </p>
-          </div>
-          <span
-            className="pill"
-            style={{
-              background: '#1E2024',
-              color: '#F7931A',
-              borderColor: '#3A3224',
-            }}
-          >
-            Integer Sat Accounting
-          </span>
-        </div>
-
-        <div className="kpi-strip">
-          <div className="kpi-dark-cell">
-            <div className="kpi-label">Displayed Total BTC</div>
-            <div className="kpi-val mono" data-testid="aw-displayed-btc">
-              {formatBtcFromSats(preview.displayedTotalSats)}
+      <div className="aw-board">
+        <div className="aw-funds">
+          <div className="aw-line"><span>Bitcoin balance</span><small>{formatSats(displayedTotalSats)}</small></div>
+          <strong className="aw-total" data-testid="aw-displayed-btc">{btc(displayedTotalSats)}</strong>
+          <div className="aw-scale" aria-hidden="true">
+            <div className="aw-track">
+              {segments.map(s => <span key={s.id} data-kind={s.id} style={{width: (100 * s.sats / scale) + '%'}} />)}
             </div>
-            <div className="kpi-sub mono">{formatSats(preview.displayedTotalSats)}</div>
-          </div>
-
-          <div className="kpi-dark-cell">
-            <div className="kpi-label">Pending / Settling</div>
-            <div className="kpi-val mono" data-testid="aw-pending-btc">
-              {formatBtcFromSats(preview.pendingSats)}
-            </div>
-            <div className="kpi-sub">
-              {activeDeposit
-                ? `${activeDeposit.confirmations}/${activeDeposit.requiredConfirmations} confirmations`
-                : 'All deposits settled'}
+            <div className="aw-tick" style={{left: 100 * thresholdSats / scale + '%'}}>
+              <span>{compact(thresholdSats)} threshold</span>
             </div>
           </div>
-
-          <div className="kpi-dark-cell">
-            <div className="kpi-label">Active Loan Hold</div>
-            <div
-              className="kpi-val mono"
-              data-testid="aw-loan-hold-btc"
-              style={{ color: preview.activeLoanHoldSats > 0 ? '#F7931A' : '#FFFFFF' }}
-            >
-              {formatBtcFromSats(preview.activeLoanHoldSats)}
-            </div>
-            <div className="kpi-sub">
-              {preview.activeLoanHoldSats > 0
-                ? 'Reserved by Screen 3 quote'
-                : 'No active loan hold'}
-            </div>
-          </div>
-
-          <div className="kpi-dark-cell">
-            <div className="kpi-label">Available Settled</div>
-            <div className="kpi-val mono" data-testid="aw-available-btc">
-              {formatBtcFromSats(preview.availableSettledSats)}
-            </div>
-            <div className="kpi-sub">
-              Keep: {formatBtcFromSats(preview.keepAmountSats)}
-            </div>
-          </div>
-
-          <div className="kpi-dark-cell">
-            <div className="kpi-label">Sweepable / Queued Hold</div>
-            <div
-              className="kpi-val mono"
-              data-testid="aw-sweepable-btc"
-              style={{ color: '#4ADE80' }}
-            >
-              {preview.activeAutoWithdrawHoldSats > 0
-                ? formatBtcFromSats(preview.activeAutoWithdrawHoldSats)
-                : formatBtcFromSats(preview.sweepableNowSats)}
-            </div>
-            <div className="kpi-sub">
-              {preview.activeAutoWithdrawHoldSats > 0
-                ? 'Reserved in auto-withdraw hold'
-                : `After keep & loan holds`}
-            </div>
+          <div className="aw-breakdown">
+            {segments.map(s => (
+              <div key={s.id} data-kind={s.id}>
+                <span>{s.label}</span>
+                <strong key={s.sats} data-testid={`aw-${s.id}-btc`}>{btc(s.sats)}</strong>
+              </div>
+            ))}
           </div>
         </div>
-      </div>
 
-      {/* Status Explanation Banner */}
-      <div className={`banner ${bannerTone}`} role="status" aria-live="polite">
-        <div style={{ flex: 1, minWidth: '240px' }}>
-          <span
-            className={`pill ${
-              bannerTone === 'ok'
-                ? 'pill-ok'
-                : bannerTone === 'err'
-                  ? 'pill-err'
-                  : 'pill-warn'
-            }`}
-          >
-            {preview.stateCode}
-          </span>
-          <h2 className="banner-title tabular">{preview.headline}</h2>
-          <p className="banner-copy">{preview.explanation}</p>
-        </div>
-
-        {activeDeposit && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={onSettleAndRace}
-          >
-            Settle Deposit &amp; Run 2 Concurrent Workers
-          </button>
-        )}
-      </div>
-
-      {/* Concurrent Worker Race Proof (when triggered) */}
-      {preview.lastWorkerRace && (
-        <div className="panel-muted" style={{ marginBottom: '18px' }}>
-          <div className="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
-            <div>
-              <h2 className="panel-title">
-                Two-Worker Concurrency Proof ({preview.lastWorkerRace.settlementEventId})
-              </h2>
-              <p className="panel-desc" style={{ marginBottom: 0 }}>
-                Two separate OS worker processes opened independent SQLite WAL connections
-                simultaneously for the same settlement event.
-              </p>
-            </div>
-            <span className="pill pill-ok mono">
-              Created: {preview.lastWorkerRace.totalQueuedCreated} · Final Available:{' '}
-              {formatBtcFromSats(preview.lastWorkerRace.finalAvailableSettledSats)}
-            </span>
+        <div className="aw-status" data-testid="aw-status" data-state={stateCode} aria-live="polite">
+          <h3>{statusNames[stateCode]}</h3>
+          <p>{reasons[stateCode]}</p>
+          <div className="aw-line">
+            <span>Eligible for a new withdrawal</span>
+            <strong data-testid="aw-sweepable-btc">{btc(sweepableNowSats)}</strong>
           </div>
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Worker Process</th>
-                  <th>Outcome</th>
-                  <th>Withdrawal ID</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.lastWorkerRace.workers.map((w) => (
-                  <tr key={w.workerId}>
-                    <td className="mono">{w.workerId}</td>
-                    <td>
-                      <span
-                        className={`pill ${
-                          w.outcome === 'CREATED_RESERVATION'
-                            ? 'pill-ok'
-                            : w.outcome === 'IDEMPOTENT_REPLAY'
-                              ? 'pill-neutral'
-                              : 'pill-warn'
-                        }`}
-                      >
-                        {w.outcome}
-                      </span>
-                    </td>
-                    <td className="mono">{w.withdrawalId ?? '—'}</td>
-                    <td>{w.detail}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      <div className="grid-2">
-        {/* Left: Queued & Historical Auto-Withdrawals */}
-        <div className="panel">
-          <h2 className="panel-title">Queued &amp; Simulated Auto-Withdrawals</h2>
-          <p className="panel-desc">
-            Every queued sweep snapshots its rule version, satoshi amount, and approved address.
-            Changing your default address never silently redirects a queued sweep.
-          </p>
-
-          {preview.withdrawals.length === 0 ? (
-            <div className="panel-muted" style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
-              No sweep queued yet because eligible settled BTC (
-              <span className="mono">{formatBtcFromSats(preview.availableSettledSats)}</span>) is
-              below the{' '}
-              <span className="mono">{formatBtcFromSats(preview.rule.thresholdSats)}</span>{' '}
-              threshold. Settle <span className="mono">dep_btc_01</span> to trigger the two-worker
-              race.
+          {active ? (
+            <div data-testid={`withdrawal-card-${active.status}`}>
+              <div className="aw-line"><span>Original wallet</span><strong>{active.destinationLabelSnapshot}</strong></div>
+              <div className="aw-line">
+                <span>{paused ? 'Manual review' : 'Scheduled broadcast'}</span>
+                <strong data-testid="aw-broadcast-countdown">{paused ? 'On hold' : 'In ' + duration(broadcastMinutes)}</strong>
+              </div>
+              <div className="aw-line">
+                <span>{cancelMinutes > 0 ? 'Earliest broadcast in' : 'Broadcast'}</span>
+                <strong data-testid="aw-cancel-countdown">{cancelMinutes > 0 ? duration(cancelMinutes) : paused ? 'Confirm original wallet' : 'Available now'}</strong>
+              </div>
+              <div className="aw-actions">
+                {alternate && !paused && (
+                  <button className="btn btn-primary" disabled={busy}
+                    aria-label="Switch Default to Hardware Multisig #2"
+                    onClick={() => onChangeDefaultDestination(alternate.id)}>Switch to {alternate.label}</button>
+                )}
+                {(paused || cancelMinutes > 0) && (
+                  <button className={`btn ${paused ? 'btn-primary' : 'btn-secondary'}`} disabled={busy}
+                    aria-label="Cancel & Release Hold" onClick={() => onCancel(active.id)}>Cancel &amp; release hold</button>
+                )}
+                {!cancelMinutes && (
+                  <button className="btn btn-secondary" disabled={busy} onClick={() => onBroadcast(active.id, paused)}>
+                    {paused ? 'Confirm original wallet & broadcast' : 'Simulate broadcast'}
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
-            <div className="stack-sm">
-              {preview.withdrawals.map((wd) => {
-                const pillCls =
-                  wd.status === 'BROADCAST_SIMULATED'
-                    ? 'pill-ok'
-                    : wd.status === 'PAUSED_DESTINATION_CHANGED'
-                      ? 'pill-err'
-                      : wd.status === 'CANCELED'
-                        ? 'pill-neutral'
-                        : 'pill-warn';
-                return (
-                  <div
-                    key={wd.id}
-                    className="panel-muted"
-                    data-testid={`withdrawal-card-${wd.status}`}
-                  >
-                    <div
-                      className="row"
-                      style={{ justifyContent: 'space-between', marginBottom: '6px' }}
-                    >
-                      <div className="row">
-                        <span className={`pill ${pillCls}`}>{wd.status}</span>
-                        <span className="mono" style={{ fontWeight: 650 }}>
-                          {formatBtcFromSats(wd.amountSats)}
-                        </span>
-                      </div>
-                      <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-                        Rule v{wd.ruleVersionSnapshot} · {wd.triggeredByWorker}
-                      </span>
-                    </div>
-
-                    <div style={{ fontSize: '13px' }}>
-                      <strong>Pinned Destination:</strong> {wd.destinationLabelSnapshot}
-                      <div
-                        className="mono"
-                        style={{
-                          fontSize: '11.5px',
-                          color: 'var(--ink-secondary)',
-                          wordBreak: 'break-all',
-                        }}
-                      >
-                        {wd.destinationAddressSnapshot}
-                      </div>
-                    </div>
-
-                    {wd.pauseReason && (
-                      <div className="feedback err" style={{ marginTop: '8px', marginBottom: '8px' }}>
-                        {wd.pauseReason}
-                      </div>
-                    )}
-
-                    {wd.broadcastTxId && (
-                      <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ok-ink)', marginTop: '6px' }}>
-                        Simulated TxID: {wd.broadcastTxId}
-                      </div>
-                    )}
-
-                    {(wd.status === 'QUEUED' || wd.status === 'PAUSED_DESTINATION_CHANGED') && (
-                      <div className="row" style={{ marginTop: '10px' }}>
-                        {wd.status === 'QUEUED' ? (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            disabled={busy}
-                            onClick={() => onBroadcast(wd.id, false)}
-                          >
-                            Simulate On-Chain Broadcast
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            disabled={busy}
-                            onClick={() => onBroadcast(wd.id, true)}
-                          >
-                            Confirm Pinned Destination &amp; Broadcast
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          disabled={busy}
-                          onClick={() => onCancel(wd.id)}
-                        >
-                          Cancel &amp; Release Hold
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <>
+              <div className="aw-line"><span>Keep on Strike</span><strong>{btc(keepAmountSats)}</strong></div>
+              {deposit && <div className="aw-line">
+                <span>Available after keep amount</span>
+                <strong data-testid="aw-after-keep">{btc(Math.max(0, availableSettledSats - keepAmountSats))}</strong>
+              </div>}
+              {deposit && destination?.isEligibleNow && (
+                <div className="aw-line"><span>After settlement</span><strong data-testid="aw-projected">{btc(afterSettlement)}</strong></div>
+              )}
+              <div className="aw-line"><span>Default wallet</span><strong>{destination?.label}</strong></div>
+              <div className="aw-actions">
+                {deposit ? (
+                  <button className="btn btn-primary" disabled={busy}
+                    aria-label="Settle Deposit & Run 2 Concurrent Workers" onClick={onSettleAndRace}>
+                    Settle deposit &amp; run two workers
+                  </button>
+                ) : activeLoanHoldSats ? (
+                  <button className="btn btn-primary" onClick={() => onNavigateTab('loans')}>Review reserved payment</button>
+                ) : (
+                  <a className="btn btn-secondary" href="#aw-wallets">Manage wallets</a>
+                )}
+              </div>
+            </>
           )}
         </div>
+      </div>
+      {feedback?.tone === 'err' && <p className="aw-error" role="alert">{feedback.text}</p>}
 
-        {/* Right: Destinations, 5-Day Delay & Rule Settings */}
-        <div className="stack-md">
-          <div className="panel">
-            <h2 className="panel-title">Destination Queue &amp; 5-Day Security Delay</h2>
-            <p className="panel-desc">
-              Switching the default destination pauses any queued sweep while keeping its original
-              destination pinned. New addresses stay locked for 5 simulated days.
-            </p>
-
-            <div className="stack-sm">
-              {preview.destinations.map((d) => (
-                <div
-                  key={d.id}
-                  style={{
-                    border: `1px solid ${d.isDefault ? 'var(--ink-primary)' : 'var(--border-subtle)'}`,
-                    borderRadius: 'var(--radius-sm)',
-                    padding: '10px 12px',
-                    background: d.isDefault ? 'var(--bg-surface)' : 'var(--bg-canvas)',
-                  }}
-                >
-                  <div className="row" style={{ justifyContent: 'space-between' }}>
-                    <strong>{d.label}</strong>
-                    <div className="row">
-                      {d.isDefault && <span className="pill pill-neutral">Default</span>}
-                      <span className={`pill ${d.isEligibleNow ? 'pill-ok' : 'pill-warn'}`}>
-                        {d.isEligibleNow ? 'Eligible' : `Locked (${d.remainingDelayHours}h left)`}
-                      </span>
+      {race && (
+        <div className="aw-race" data-testid="aw-race">
+          <div><span>Settlement event</span><strong>1 deposit</strong></div>
+          {['split','merge'].map((direction,i) => (
+            <React.Fragment key={direction}>
+              <svg aria-hidden="true" className={'aw-' + direction} viewBox="0 0 110 80" preserveAspectRatio="none">
+                <path d="M0 40 H25 C60 40 48 19 86 19 H110 M0 40 H25 C60 40 48 61 86 61 H110" />
+              </svg>
+              {!i && (
+                <div className="aw-workers">
+                  {race.workers.map((worker,index) => (
+                    <div key={worker.workerId} className="aw-line" title={worker.workerId}>
+                      <span>Worker {index+1}</span>
+                      <b data-outcome={worker.outcome}>{workerLabels[worker.outcome]}</b>
                     </div>
-                  </div>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: '11.5px',
-                      color: 'var(--ink-secondary)',
-                      wordBreak: 'break-all',
-                      marginTop: '3px',
-                    }}
-                  >
-                    {d.address}
-                  </div>
-                  {!d.isDefault && (
-                    <div style={{ marginTop: '8px' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={busy}
-                        onClick={() => onChangeDefaultDestination(d.id)}
-                      >
-                        Set as Default Destination
-                      </button>
-                    </div>
-                  )}
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+            </React.Fragment>
+          ))}
+          <div><span>Created at settlement</span><strong data-testid="aw-created">
+            {race.totalQueuedCreated} withdrawal{race.totalQueuedCreated === 1 ? '' : 's'}
+          </strong></div>
+        </div>
+      )}
 
-            <form onSubmit={handleAddDestSubmit} style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px solid var(--border-subtle)' }}>
-              <div className="stack-sm">
-                <div className="field">
-                  <label htmlFor="new-dest-label">Add New Cold-Storage Destination (Triggers 5-Day Delay)</label>
-                  <input
-                    id="new-dest-label"
-                    className="input"
-                    value={newLabel}
-                    onChange={(e) => setNewLabel(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="new-dest-addr">Synthetic Bech32 Address</label>
-                  <input
-                    id="new-dest-addr"
-                    className="input mono"
-                    value={newAddr}
-                    onChange={(e) => setNewAddr(e.target.value)}
-                  />
-                </div>
-                <div className="row">
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
-                    Add Address (5-Day Delay)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={busy}
-                    onClick={() => onAdvanceDays(5)}
-                  >
-                    Advance Clock +5 Days
-                  </button>
-                </div>
+      {active && (
+        <div className="aw-actions aw-time">
+          <span>{paused ? 'Automatic broadcast paused. You can still cancel.' : cancelMinutes > 0
+            ? `Cancel within ${duration(cancelMinutes)}. Timings use the simulation clock.` : 'The cancellation window has closed.'}</span>
+          {cancelMinutes > 0 && <button className="btn btn-secondary" disabled={busy}
+            onClick={() => onAdvanceMinutes(cancelMinutes)}>Advance to 12h</button>}
+          {!paused && broadcastMinutes > 0 && <button className="btn btn-secondary" disabled={busy}
+            onClick={() => onAdvanceMinutes(broadcastMinutes)}>Advance to 24h</button>}
+        </div>
+      )}
+
+      <div id="aw-wallets" className="aw-wallets">
+        <div>
+          <h3>Destination wallets</h3>
+          {preview.destinations.map(d => (
+            <div className="aw-wallet" key={d.id}>
+              <div>
+                <strong>{d.label}</strong>
+                <span>{d.isEligibleNow ? 'Eligible' : `Locked (${d.remainingDelayHours}h left)`}</span>
+                <code>{d.address}</code>
               </div>
-            </form>
+              {d.isDefault ? <small>Default</small> : <button className="btn btn-secondary"
+                disabled={busy} onClick={() => onChangeDefaultDestination(d.id)}>Set as default</button>}
+            </div>
+          ))}
+        </div>
+        <form onSubmit={addAddress}>
+          <h3>Add a simulated wallet</h3>
+          <label>Wallet name<input required value={newLabel} onChange={e => setNewLabel(e.target.value)} /></label>
+          <label>Test address<input required value={newAddr} onChange={e => setNewAddr(e.target.value)} /></label>
+          <div className="aw-actions">
+            <button type="submit" className="btn btn-secondary" disabled={busy}
+              aria-label="Add Address (5-Day Delay)">Add address · 5-day wait</button>
+            <button type="button" className="btn btn-secondary" disabled={busy}
+              aria-label="Fast-Forward Clock +5 Days" onClick={() => onAdvanceDays(5)}>Advance 5 days</button>
           </div>
-        </div>
+        </form>
       </div>
-
-      {/* Separated Demo Controls */}
-      <div className="demo-box" aria-label="Demo controls for Auto-Withdrawal Preview">
-        <div className="demo-box-header">
-          <span className="eyebrow" style={{ margin: 0 }}>
-            Demo Simulation Controls (Separate from Member Actions)
-          </span>
-          <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-            Spawns 2 independent SQLite worker processes racing on{' '}
-            <span className="mono">dep_btc_01</span>.
-          </span>
-        </div>
-        <div className="row">
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={busy}
-            onClick={onSettleAndRace}
-          >
-            Settle dep_btc_01 &amp; Race 2 Workers
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onChangeDefaultDestination('dest_cold_02')}
-          >
-            Switch Default to Hardware Multisig #2
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => onAdvanceDays(5)}
-          >
-            Fast-Forward Clock +5 Days
-          </button>
-        </div>
-      </div>
+      {preview.withdrawals.map(w => (
+        <details key={w.id} className="aw-history"
+          data-testid={active?.id === w.id ? undefined : `withdrawal-card-${w.status}`}>
+          <summary>{w.destinationLabelSnapshot} · {btc(w.amountSats)} · {w.status.replaceAll('_', ' ').toLowerCase()}</summary>
+          <p>Rule v{w.ruleVersionSnapshot} · {w.triggeredByWorker} · {w.createdAtIso}</p>
+          <code>{w.destinationAddressSnapshot}</code>
+          {w.pauseReason && <p>{w.pauseReason}</p>}
+          {w.broadcastTxId && <code>{w.broadcastTxId}</code>}
+        </details>
+      ))}
+      <details className="aw-history">
+        <summary>Eligibility and worker details</summary>
+        <p>{preview.stateCode} · {preview.explanation}</p>
+        {race && <p>{race.settlementEventId} · Available after settlement {btc(race.finalAvailableSettledSats)}</p>}
+        {race?.workers.map(w => <p key={w.workerId}>{w.workerId} · {w.outcome} · {w.withdrawalId} · {w.detail}</p>)}
+      </details>
     </section>
   );
 };
